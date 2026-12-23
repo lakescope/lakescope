@@ -26,6 +26,8 @@ Delta Lake transaction log visualizer — reads directly from `_delta_log/` via 
 - Docker + Docker Compose v2
 - AWS credentials with **s3:GetObject** and **s3:ListBucket** on the target bucket
 
+To try LakeScope without an AWS account, see [Run locally without AWS](#run-locally-without-aws).
+
 ## Quick start (Docker)
 
 ```bash
@@ -50,9 +52,60 @@ LakeScope has **no authentication**: anyone who can reach it can read whatever i
 
 Use AWS credentials limited to read access on the buckets you want to inspect.
 
+## Run locally without AWS
+
+Starts LakeScope with a local S3 emulator ([moto](https://docs.getmoto.org/)) and two sample tables.
+
+You need Docker with Compose v2 **and a running Docker daemon** (for example Docker Desktop or Colima); the command-line client alone is not enough. You do not need an AWS account, Node.js or uv.
+
+**Start**
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.local.yml up --build
+```
+
+Open **http://localhost:3000** and paste one of the sample paths:
+
+| Path | What it shows |
+|---|---|
+| `s3://lake/team/orders.delta` | A partitioned table with 14 commits, including WRITE, OPTIMIZE and VACUUM |
+| `s3://lake/team/broken.delta` | The same table with an unreadable checkpoint, so LakeScope reads the JSON log and has no file statistics |
+
+This setup always uses fixed dummy credentials, never the AWS settings in your shell. Compose may warn that `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` are not set; you can ignore that here.
+
+**Test** (in a second terminal, or on its own: it starts whatever is not running)
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.local.yml run --rm e2e
+```
+
+This runs every end-to-end check of the API and the UI in a browser, and exits non-zero if any fails. The first run downloads a large browser image (about 3.6 GB on disk). A failed UI test leaves a screenshot and a trace in `e2e/artifacts/test-results/`; open the trace at [trace.playwright.dev](https://trace.playwright.dev), which reads the file in your browser. After changing the backend or frontend, run the start command again before testing; changes to the tests themselves are picked up automatically.
+
+**View logs, reset the data, stop**
+
+```bash
+# Logs of one service: s3, seed, backend or frontend
+docker compose -f docker-compose.yml -f docker-compose.local.yml logs backend
+
+# Recreate the sample tables. Needed after restarting s3, which keeps its data in memory
+docker compose -f docker-compose.yml -f docker-compose.local.yml run --rm seed
+
+docker compose -f docker-compose.yml -f docker-compose.local.yml down
+```
+
+**Troubleshooting**
+
+- `Cannot connect to the Docker daemon` or `failed to connect to the docker API`: Docker is installed but not running. Start Docker Desktop, or run `colima start`, and try again.
+- `port is already allocated` or `address already in use`: something else uses port 3000, perhaps a LakeScope started without the local file. Stop it (`docker ps` lists containers, `lsof -i :3000` other programs) and start again.
+- `service "seed" didn't complete successfully`: the sample tables could not be created, so the app does not start. See `logs seed`.
+
+The emulator accepts any credentials and region, so it cannot show whether yours would work on real S3.
+
 ## Local development (no Docker)
 
-**Backend** (needs [uv](https://docs.astral.sh/uv/); versions come from `backend/uv.lock`)
+You need [uv](https://docs.astral.sh/uv/), which can install Python 3.12 for you, and Node.js 20 with npm.
+
+**Backend** (versions come from `backend/uv.lock`)
 
 ```bash
 cd backend
@@ -84,6 +137,8 @@ Open **http://localhost:5173**
 | `ALLOWED_BUCKETS` | _(empty: any bucket)_ | Comma-separated bucket names that may be read or browsed |
 | `ALLOWED_HOSTS` | _(empty)_ | Comma-separated extra host names the API answers to, without ports |
 | `AWS_REGION` | `us-east-1` | Region (auto-detected from bucket location if omitted) |
+| `AWS_ENDPOINT_URL` | _(empty: AWS)_ | S3 endpoint to use instead of AWS, such as a local emulator. Set by `docker-compose.local.yml`; `docker-compose.yml` does not pass it on |
+| `AWS_ALLOW_HTTP` | _(empty)_ | `true` allows an `http://` endpoint. Local use only. Without it, browsing works but every table request returns 500, because delta-rs refuses plain HTTP |
 
 ### Access limits
 
@@ -114,7 +169,7 @@ The reader lives in `backend/src/delta_reader.py`. Swap `DeltaTable` for a diffe
 ## Contributing
 
 1. Fork and create a feature branch
-2. Run backend + frontend locally (see above)
+2. Run backend + frontend locally (see above), and the backend and end-to-end tests
 3. Open a pull request — describe what and why
 
 ## License
