@@ -29,18 +29,26 @@ Delta Lake transaction log visualizer — reads directly from `_delta_log/` via 
 ## Quick start (Docker)
 
 ```bash
-# Using env-var credentials (CI, ECS task roles, etc.)
+# Using env-var credentials
 AWS_ACCESS_KEY_ID=... AWS_SECRET_ACCESS_KEY=... docker compose up --build
 
-# Using a named AWS profile from ~/.aws/credentials
-docker compose run --rm -e AWS_PROFILE=my-profile \
-  -v ~/.aws:/root/.aws:ro backend
+# Using a named AWS profile (AWS CLI v2): passes only that profile's credentials
+eval "$(aws configure export-credentials --profile my-profile --format env)"
+docker compose up --build
 
 # Override region
 AWS_REGION=eu-west-1 docker compose up --build
 ```
 
 Open **http://localhost:3000**, paste an `s3://` path in the search bar, and press Enter.
+
+Temporary credentials expire; export them again and re-run `docker compose up` when they do. Do not mount `~/.aws` into the container: it would expose every profile you have, not just the one LakeScope needs.
+
+### Network access
+
+LakeScope has **no authentication**: anyone who can reach it can read whatever its AWS credentials can read. Docker Compose therefore publishes only the UI, on `127.0.0.1:3000`. The backend is not published; use `http://localhost:3000/api/…` to call the API. Before changing the port binding to make LakeScope reachable from other machines, put it behind a reverse proxy that authenticates users.
+
+Use AWS credentials limited to read access on the buckets you want to inspect.
 
 ## Local development (no Docker)
 
