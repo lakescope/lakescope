@@ -132,6 +132,29 @@ test('a link restores the table, commit and filter, also after a reload', async 
   await expectRestored()
 })
 
+for (const slow of ['history', 'info']) {
+  test(`a commit link opens the page with that commit when ${slow} arrives last`, async ({ page }) => {
+    await page.route(`**/api/${slow}?**`, async route => {
+      await new Promise(resolve => setTimeout(resolve, 800))
+      await route.continue()
+    })
+    await page.goto(`/?${new URLSearchParams({ path: ORDERS, v: '2' })}`)
+    await expect(selectedRow(page)).toContainText('v2')
+    await expect(timeline(page)).toContainText('2 / 2')
+  })
+}
+
+test('a refresh keeps the current timeline page', async ({ page }) => {
+  await loadOrders(page)
+  await timeline(page).getByRole('button', { name: 'next' }).click()
+  await expect(timeline(page)).toContainText('2 / 2')
+  const refreshed = page.waitForResponse(res => res.url().includes('/api/history'))
+  await page.getByRole('button', { name: 'refresh' }).click()
+  await refreshed
+  await expect(page.getByRole('button', { name: 'refresh' })).toBeEnabled()
+  await expect(timeline(page)).toContainText('2 / 2')
+})
+
 test('j and k move between commits', async ({ page }) => {
   await loadOrders(page)
   // Shortcuts are ignored while an input has focus

@@ -20,13 +20,15 @@ export default function CommitTimeline({ commits, loading, error, selectedV, onS
     setPage(0)
   }
 
-  // Auto-jump to the page containing the selected commit (e.g. from keyboard nav)
+  // Auto-jump to the page containing the selected commit (e.g. from keyboard nav), also when the
+  // commits arrive after the selection (from a link). A refresh keeps the current page.
+  const loaded = !!commits
   useEffect(() => {
     if (selectedV == null || !filtered.length) return
     const idx = filtered.findIndex(c => c.version === selectedV)
     if (idx === -1) return
     setPage(Math.floor(idx / PAGE_SIZE))
-  }, [selectedV])
+  }, [selectedV, loaded])
 
   return (
     <div data-testid="commit-timeline" style={{ ...s.card, display: 'flex', flexDirection: 'column', minHeight: 0 }}>
