@@ -130,7 +130,7 @@ export function FileSizeChart({ filesData }) {
   const smallPct = Math.round(((buckets['<1MB'] || 0) + (buckets['1-10MB'] || 0)) / total * 100)
 
   return (
-    <div style={s.card}>
+    <div data-testid="file-sizes" style={s.card}>
       <div style={s.cardTitle}>◈ file size distribution</div>
       {entries.map(e => {
         const count = buckets[e.key] || 0

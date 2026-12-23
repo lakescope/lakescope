@@ -1,0 +1,163 @@
+import { test, expect, ORDERS, BROKEN, MISSING, LATEST } from './fixtures.js'
+
+const timeline = page => page.getByTestId('commit-timeline')
+const rows = page => timeline(page).getByTestId('commit-row')
+const selectedRow = page => timeline(page).locator('[data-testid="commit-row"][aria-current="true"]')
+const filterButton = (page, name) => timeline(page).getByRole('button', { name, exact: true })
+
+async function load(page, path) {
+  await page.goto('/')
+  await page.getByLabel('Table path').fill(path)
+  await page.getByLabel('Table path').press('Enter')
+}
+
+async function loadOrders(page) {
+  await load(page, ORDERS)
+  await expectSelected(page, LATEST)
+}
+
+async function expectSelected(page, version) {
+  await expect(page.getByTestId('commit-detail')).toContainText(`commit detailv${version}`)
+  await expect(page).toHaveURL(url => url.searchParams.get('v') === String(version))
+}
+
+/** True once the chart has drawn something on its canvas. */
+const isDrawn = canvas => canvas.evaluate(el =>
+  el.getContext('2d').getImageData(0, 0, el.width, el.height).data.some(value => value !== 0))
+
+test('entering a path shows the table', async ({ page }) => {
+  await loadOrders(page)
+
+  await expect(page.getByTestId('path-bar')).toContainText(`v${LATEST}`)
+  await expect(page.getByTestId('path-bar')).toContainText('4 files')
+  await expect(page.getByTestId('metric-total-rows')).toContainText('22')
+  await expect(page.getByTestId('metric-partitioned-by')).toContainText('day')
+
+  for (const name of ['Live file count per version', 'Operations breakdown']) {
+    const chart = page.getByRole('img', { name })
+    await expect(chart).toBeVisible()
+    await expect.poll(() => isDrawn(chart)).toBe(true)
+  }
+  await expect(page.getByTestId('file-sizes')).toContainText('< 1 MB100%')
+
+  await expect(page.getByTestId('health-current-version')).toContainText(`v${LATEST}`)
+  await expect(page.getByTestId('health-last-vacuum')).toContainText('v12')
+  await expect(page.getByTestId('health-last-optimize')).toContainText('v10')
+
+  await expect(rows(page)).toHaveCount(10)
+  await expect(page.getByTestId('schema')).toContainText('id')
+  await expect(page.getByTestId('schema')).toContainText('long')
+  await expect(page.getByTestId('schema')).toContainText('day')
+  await expect(page.getByTestId('error')).toHaveCount(0)
+})
+
+test('a table can be loaded from the S3 browser', async ({ page }) => {
+  await page.goto('/')
+  await page.getByRole('button', { name: 'browse' }).click()
+  const browser = page.getByTestId('s3-browser')
+  await browser.getByLabel('Bucket prefix').fill('s3://lake/')
+  await browser.getByRole('button', { name: 'go', exact: true }).click()
+  // Row names start with an icon, unlike the breadcrumbs
+  await browser.getByRole('button', { name: /^\S+ ?team$/ }).click()
+  await expect(browser.getByRole('button', { name: /broken\.delta$/ })).toBeVisible()
+  await browser.getByRole('button', { name: /orders\.delta$/ }).click()
+
+  await expectSelected(page, LATEST)
+  await expect(page.getByTestId('metric-total-rows')).toContainText('22')
+  await expect(page.getByLabel('Table path')).toHaveValue(/^s3:\/\/lake\/team\/orders\.delta\/?$/)
+})
+
+test('selecting a commit shows its details', async ({ page }) => {
+  await loadOrders(page)
+  await rows(page).filter({ hasText: 'OPTIMIZE' }).click()
+  await expectSelected(page, 10)
+  await expect(page.getByTestId('commit-detail')).toContainText('OPTIMIZE')
+  await expect(selectedRow(page)).toContainText('v10')
+})
+
+test('the timeline can be filtered by operation', async ({ page }) => {
+  await loadOrders(page)
+  await filterButton(page, 'vacuum end').click()
+  await expect(rows(page)).toHaveCount(1)
+  await expect(rows(page)).toContainText('v12')
+  await expect(page).toHaveURL(url => url.searchParams.get('op') === 'VACUUM END')
+
+  await filterButton(page, 'merge').click()
+  await expect(rows(page)).toHaveCount(0)
+  await expect(timeline(page)).toContainText('no commits match filter')
+
+  await filterButton(page, 'all').click()
+  await expect(rows(page)).toHaveCount(10)
+})
+
+test('the timeline has pages', async ({ page }) => {
+  await loadOrders(page)
+  await expect(timeline(page)).toContainText('1 / 2')
+  await expect(rows(page).first()).toContainText('v13')
+
+  await timeline(page).getByRole('button', { name: 'next' }).click()
+  await expect(timeline(page)).toContainText('2 / 2')
+  await expect(rows(page)).toHaveCount(4)
+  await expect(rows(page).last()).toContainText('v0')
+
+  await timeline(page).getByRole('button', { name: 'prev' }).click()
+  await expect(timeline(page)).toContainText('1 / 2')
+  await expect(rows(page).first()).toContainText('v13')
+})
+
+test('a link restores the table, commit and filter, also after a reload', async ({ page }) => {
+  const expectRestored = async () => {
+    await expectSelected(page, 7)
+    await expect(page.getByLabel('Table path')).toHaveValue(ORDERS)
+    await expect(filterButton(page, 'write')).toHaveAttribute('aria-pressed', 'true')
+    await expect(timeline(page)).toContainText('11 commits')
+    await expect(page).toHaveURL(url =>
+      url.searchParams.get('path') === ORDERS && url.searchParams.get('op') === 'WRITE')
+  }
+  await page.goto(`/?${new URLSearchParams({ path: ORDERS, v: '7', op: 'WRITE' })}`)
+  await expectRestored()
+  await page.reload()
+  await expectRestored()
+})
+
+test('j and k move between commits', async ({ page }) => {
+  await loadOrders(page)
+  // Shortcuts are ignored while an input has focus
+  await page.getByLabel('Table path').blur()
+  await page.keyboard.press('j')
+  await expectSelected(page, 12)
+  await page.keyboard.press('j')
+  await expectSelected(page, 11)
+  await page.keyboard.press('k')
+  await expectSelected(page, 12)
+})
+
+test('? opens the shortcuts and Esc closes them', async ({ page }) => {
+  await page.goto('/')
+  await expect(page.getByLabel('Table path')).toBeVisible()
+  const shortcuts = page.getByRole('dialog', { name: 'Keyboard shortcuts' })
+  await page.keyboard.press('?')
+  await expect(shortcuts).toBeVisible()
+  await page.keyboard.press('Escape')
+  await expect(shortcuts).toHaveCount(0)
+})
+
+test('a table with an unreadable checkpoint is usable without file statistics', async ({ page }) => {
+  await load(page, BROKEN)
+  await expectSelected(page, LATEST)
+  await expect(page.getByTestId('metric-total-rows')).toContainText('—')
+  await expect(page.getByTestId('path-bar')).not.toContainText('files')
+  await expect(page.getByTestId('health-last-optimize')).toContainText('v10')
+  await expect(page.getByTestId('schema')).toContainText('long')
+  await expect(page.getByTestId('error')).toHaveCount(0)
+
+  await expect(rows(page)).toHaveCount(10)
+  await rows(page).filter({ hasText: 'OPTIMIZE' }).click()
+  await expectSelected(page, 10)
+})
+
+test('a missing table shows an error', async ({ page }) => {
+  await load(page, MISSING)
+  await expect(page.getByTestId('error')).toContainText('Reading table info failed')
+  await expect(timeline(page)).toHaveCount(0)
+})

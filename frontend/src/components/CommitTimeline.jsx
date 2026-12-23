@@ -29,12 +29,12 @@ export default function CommitTimeline({ commits, loading, error, selectedV, onS
   }, [selectedV])
 
   return (
-    <div style={{ ...s.card, display: 'flex', flexDirection: 'column', minHeight: 0 }}>
+    <div data-testid="commit-timeline" style={{ ...s.card, display: 'flex', flexDirection: 'column', minHeight: 0 }}>
       <div style={s.cardTitle}>◈ commit timeline</div>
 
       <div style={{ display: 'flex', gap: 4, marginBottom: 12, flexWrap: 'wrap' }}>
         {OPS.map(op => (
-          <button key={op} onClick={() => handleFilter(op)} style={{
+          <button key={op} aria-pressed={filter === op} onClick={() => handleFilter(op)} style={{
             fontSize: 11, padding: '3px 9px', borderRadius: 4, cursor: 'pointer',
             fontFamily: 'var(--font-sans)', border: '1px solid',
             borderColor: filter === op ? 'rgba(45,212,191,0.3)' : 'transparent',
@@ -108,6 +108,8 @@ function CommitRow({ c, selected, onSelect }) {
 
   return (
     <div
+      data-testid="commit-row"
+      aria-current={selected ? 'true' : undefined}
       onClick={() => onSelect(c.version)}
       onMouseEnter={e => { if (!selected) e.currentTarget.style.background = 'var(--surface2)' }}
       onMouseLeave={e => { if (!selected) e.currentTarget.style.background = 'transparent' }}

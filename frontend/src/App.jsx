@@ -46,6 +46,8 @@ const SHORTCUTS = [
 function ShortcutsOverlay({ onClose }) {
   return (
     <div
+      role="dialog"
+      aria-label="Keyboard shortcuts"
       onClick={onClose}
       style={{
         position: 'fixed', inset: 0, zIndex: 2000,

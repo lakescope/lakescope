@@ -9,7 +9,7 @@ export function CommitDetail({ commits, selectedV }) {
     : null
 
   return (
-    <div style={s.card}>
+    <div data-testid="commit-detail" style={s.card}>
       <div style={s.cardTitle}>
         ◈ commit detail
         {c && <span style={{ fontFamily: 'var(--font-mono)', color: 'var(--teal)', marginLeft: 4 }}>v{c.version}</span>}
@@ -81,7 +81,7 @@ function MetaItem({ label, value }) {
 export function SchemaPanel({ schema, loading, error }) {
   const generatedCount = schema?.filter(f => f.generated_expression).length ?? 0
   return (
-    <div style={s.card}>
+    <div data-testid="schema" style={s.card}>
       <div style={{ ...s.cardTitle, justifyContent: 'space-between' }}>
         <span>◈ schema</span>
         {generatedCount > 0 && (
