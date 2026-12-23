@@ -5,10 +5,14 @@ const rows = page => timeline(page).getByTestId('commit-row')
 const selectedRow = page => timeline(page).locator('[data-testid="commit-row"][aria-current="true"]')
 const filterButton = (page, name) => timeline(page).getByRole('button', { name, exact: true })
 
-async function load(page, path) {
-  await page.goto('/')
+async function enterPath(page, path) {
   await page.getByLabel('Table path').fill(path)
   await page.getByLabel('Table path').press('Enter')
+}
+
+async function load(page, path) {
+  await page.goto('/')
+  await enterPath(page, path)
 }
 
 async function loadOrders(page) {
@@ -19,6 +23,14 @@ async function loadOrders(page) {
 async function expectSelected(page, version) {
   await expect(page.getByTestId('commit-detail')).toContainText(`commit detailv${version}`)
   await expect(page).toHaveURL(url => url.searchParams.get('v') === String(version))
+}
+
+async function expectOnlyAnError(page) {
+  await expect(page.getByTestId('error')).toContainText('Reading table info failed')
+  for (const id of ['commit-timeline', 'commit-detail', 'schema', 'file-count', 'file-sizes', 'metric-total-rows']) {
+    await expect(page.getByTestId(id)).toHaveCount(0)
+  }
+  await expect(page.getByTestId('path-bar')).not.toContainText('4 files')
 }
 
 /** True once the chart has drawn something on its canvas. */
@@ -158,6 +170,37 @@ test('a table with an unreadable checkpoint is usable without file statistics', 
 
 test('a missing table shows an error', async ({ page }) => {
   await load(page, MISSING)
-  await expect(page.getByTestId('error')).toContainText('Reading table info failed')
-  await expect(timeline(page)).toHaveCount(0)
+  await expectOnlyAnError(page)
+})
+
+test('a missing table does not show the table loaded before it', async ({ page }) => {
+  await loadOrders(page)
+  await enterPath(page, MISSING)
+  await expectOnlyAnError(page)
+})
+
+test('a failed refresh does not show the old data', async ({ page }) => {
+  await loadOrders(page)
+  await page.route('**/api/**', route => route.fulfill({ status: 500, body: 'Reading table info failed' }))
+  await page.getByRole('button', { name: 'refresh' }).click()
+  await expectOnlyAnError(page)
+})
+
+test('a slow response for the previous table is ignored', async ({ page }) => {
+  let release
+  const released = new Promise(resolve => { release = resolve })
+  await page.route(url => url.pathname === '/api/schema' && url.searchParams.get('path') === ORDERS, async route => {
+    await released
+    await route.fulfill({ json: [{ name: 'previous_table', type: 'string', nullable: true }] })
+  })
+  await loadOrders(page)
+  await enterPath(page, BROKEN)
+  await expect(page.getByTestId('schema')).toContainText('long')
+
+  const late = page.waitForResponse(res => res.url().includes('/api/schema'))
+  release()
+  await (await late).finished()
+  await page.evaluate(() => new Promise(resolve => setTimeout(resolve, 100))) // time to render it
+  await expect(page.getByTestId('schema')).toContainText('long')
+  await expect(page.getByTestId('schema')).not.toContainText('previous_table')
 })
