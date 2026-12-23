@@ -50,3 +50,27 @@ test('operations are drawn in the colors of the legend', async ({ page }) => {
   })
   await expect.poll(drawn).toEqual({ blue: true, amber: true, black: false })
 })
+
+// Commits and grid days must use the same clock, whatever the browser's time zone
+for (const [timezoneId, now] of [
+  ['UTC', '2026-07-15T12:00:00Z'],
+  ['Europe/Berlin', '2026-07-15T12:00:00Z'],
+  ['Asia/Tokyo', '2026-07-15T12:00:00Z'],
+  ['America/New_York', '2026-07-15T02:00:00Z'], // still the day before in New York
+]) {
+  test.describe(timezoneId, () => {
+    test.use({ timezoneId })
+
+    test('the heatmap shows a commit made just now', async ({ page }) => {
+      await page.clock.setFixedTime(new Date(now))
+      await page.route('**/api/history?**', route =>
+        route.fulfill({ json: [{ ...commit(0, 'WRITE', 4, 0), timestamp: Date.parse(now) }] }))
+      await open(page, ORDERS)
+      const days = page.getByTestId('heatmap-day')
+      await expect(days.last()).toHaveAttribute('data-date', '2026-07-15')
+      await expect(days.last()).toHaveCSS('background-color', 'rgba(45, 212, 191, 0.2)')
+      const dates = await days.evaluateAll(cells => cells.map(cell => cell.dataset.date))
+      expect(new Set(dates).size).toBe(dates.length)
+    })
+  })
+}
