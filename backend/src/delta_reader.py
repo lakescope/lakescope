@@ -1,6 +1,7 @@
 import json
 import boto3
 import os
+from datetime import datetime, timezone
 from deltalake import DeltaTable
 from typing import Optional
 import logging
@@ -82,6 +83,13 @@ def _safe_int(d: dict, key: str) -> Optional[int]:
         return None
 
 
+def _iso_utc(epoch_ms: Optional[int]) -> Optional[str]:
+    """delta-rs reports modification times as epoch milliseconds; the API returns ISO 8601 (UTC)."""
+    if epoch_ms is None:
+        return None
+    return datetime.fromtimestamp(epoch_ms / 1000, tz=timezone.utc).replace(tzinfo=None).isoformat()
+
+
 class DeltaReader:
     def __init__(self, path: str, profile: Optional[str], region: Optional[str]):
         self.path = path.rstrip("/")
@@ -99,13 +107,14 @@ class DeltaReader:
     # delta-rs helpers (fast path for small/medium tables)
     # -------------------------------------------------------------------------
 
-    def _load(self, without_files: bool = False) -> DeltaTable:
+    def _load(self) -> DeltaTable:
         opts = _resolve_storage_options(self.profile, self.region)
-        return DeltaTable(self.path, storage_options=opts, without_files=without_files)
+        return DeltaTable(self.path, storage_options=opts)
 
     def _add_actions(self, dt: DeltaTable) -> dict:
         log.info("Reading add actions from checkpoint...")
-        result = dt.get_add_actions(flatten=True).to_pydict()
+        table = dt.get_add_actions(flatten=True)
+        result = {name: table.column(name).to_pylist() for name in table.column_names}
         log.info("Add actions loaded: %d files", len(result.get("path", [])))
         return result
 
@@ -196,10 +205,9 @@ class DeltaReader:
     def get_info(self) -> dict:
         log.info("get_info: loading table")
         try:
-            dt = self._load(without_files=False)
+            dt = self._load()
             meta = dt.metadata()
-            files = dt.files()
-            num_files = len(files)
+            num_files = len(dt.file_uris())
             total_bytes = None
             avg_bytes = None
             total_rows = None
@@ -258,7 +266,7 @@ class DeltaReader:
     def get_history(self, limit: int = 100) -> list[dict]:
         log.info("get_history: limit=%d", limit)
         try:
-            dt = self._load(without_files=True)
+            dt = self._load()
             raw = dt.history(limit=limit)
             result = []
             for entry in raw:
@@ -328,7 +336,7 @@ class DeltaReader:
     def get_schema(self) -> list[dict]:
         log.info("get_schema: loading")
         try:
-            dt = self._load(without_files=True)
+            dt = self._load()
             return [_schema_field(f.name, str(f.type), f.nullable, f.metadata or {})
                     for f in dt.schema().fields]
         except Exception as e:
@@ -357,7 +365,7 @@ class DeltaReader:
     def get_files(self) -> dict:
         log.info("get_files: reading add actions")
         try:
-            dt = self._load(without_files=False)
+            dt = self._load()
         except Exception as e:
             if _is_checkpoint_error(e):
                 log.warning("get_files: checkpoint too large to read — file stats unavailable: %s", e)
@@ -397,7 +405,7 @@ class DeltaReader:
                 files_sample.append({
                     "path": path,
                     "size_bytes": sz,
-                    "modification_time": mod_times[i] if i < len(mod_times) else None,
+                    "modification_time": _iso_utc(mod_times[i]) if i < len(mod_times) else None,
                     "num_records": num_records[i] if num_records and i < len(num_records) else None,
                 })
 
@@ -407,7 +415,7 @@ class DeltaReader:
     def get_health(self) -> dict:
         log.info("get_health: loading")
         try:
-            dt = self._load(without_files=True)
+            dt = self._load()
             version = dt.version()
             history = dt.history()
         except Exception as e:

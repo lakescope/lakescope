@@ -52,14 +52,15 @@ Use AWS credentials limited to read access on the buckets you want to inspect.
 
 ## Local development (no Docker)
 
-**Backend**
+**Backend** (needs [uv](https://docs.astral.sh/uv/); versions come from `backend/uv.lock`)
 
 ```bash
 cd backend
-python -m venv .venv && source .venv/bin/activate
-pip install -r requirements.txt
-uvicorn src.main:app --reload --port 8000
+uv sync
+uv run uvicorn src.main:app --reload --port 8000
 ```
+
+Run the backend tests with `uv run pytest` (they use a local S3 emulator, no AWS account needed). After changing dependencies in `pyproject.toml`, run `uv lock` and commit the updated `uv.lock`; the Docker build fails if the two disagree.
 
 **Frontend** (separate terminal)
 
