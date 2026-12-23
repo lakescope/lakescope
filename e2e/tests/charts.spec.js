@@ -31,3 +31,22 @@ for (const [name, commit1, expected] of [
     await expect(fileCountChart(page)).toHaveText(expected)
   })
 }
+
+test('operations are drawn in the colors of the legend', async ({ page }) => {
+  await open(page, ORDERS)
+  const chart = page.getByRole('img', { name: 'Operations breakdown' })
+  /** Hues drawn on the canvas, ignoring blended edge pixels. */
+  const drawn = () => chart.evaluate(canvas => {
+    const { data } = canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height)
+    const pixels = { blue: 0, amber: 0, black: 0 }
+    for (let i = 0; i < data.length; i += 4) {
+      const [r, g, b, alpha] = data.slice(i, i + 4)
+      if (alpha < 100) continue
+      if (r + g + b < 30) pixels.black++
+      else if (b > r + 100) pixels.blue++ // WRITE
+      else if (r > b + 100) pixels.amber++ // OPTIMIZE
+    }
+    return { blue: pixels.blue > 100, amber: pixels.amber > 100, black: pixels.black > 0 }
+  })
+  await expect.poll(drawn).toEqual({ blue: true, amber: true, black: false })
+})

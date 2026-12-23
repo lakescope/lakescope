@@ -3,6 +3,12 @@ import { Chart } from 'chart.js/auto'
 import { s, Spinner, opStyle } from './ui.jsx'
 import { fileCounts } from '../fileCounts.js'
 
+/** A canvas cannot use CSS variables, so replace var(--name) with its value. */
+function canvasColor(color) {
+  const name = color.match(/^var\((--[\w-]+)\)$/)?.[1]
+  return name ? getComputedStyle(document.documentElement).getPropertyValue(name).trim() : color
+}
+
 export function FileCountChart({ commits, currentFileCount }) {
   const ref = useRef(null)
   const chartRef = useRef(null)
@@ -84,7 +90,7 @@ export function OpsChart({ commits }) {
       type: 'doughnut',
       data: {
         labels,
-        datasets: [{ data: values, backgroundColor: colors.map(c => c + '99'), borderWidth: 0 }]
+        datasets: [{ data: values, backgroundColor: colors.map(c => canvasColor(c) + '99'), borderWidth: 0 }]
       },
       options: {
         responsive: true, maintainAspectRatio: false, cutout: '60%',
