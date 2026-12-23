@@ -96,7 +96,7 @@ docker compose -f docker-compose.yml -f docker-compose.local.yml down
 **Troubleshooting**
 
 - `Cannot connect to the Docker daemon` or `failed to connect to the docker API`: Docker is installed but not running. Start Docker Desktop, or run `colima start`, and try again.
-- `port is already allocated` or `address already in use`: something else uses port 3000, perhaps a LakeScope started without the local file. Stop it (`docker ps` lists containers, `lsof -i :3000` other programs) and start again.
+- `port is already allocated` or `address already in use`: something else uses port 3000, perhaps a LakeScope started without the local file. Stop it (`docker ps` lists containers, `lsof -i :3000` other programs) and start again. Colima may report no error; the browser then shows the other program instead of LakeScope.
 - `service "seed" didn't complete successfully`: the sample tables could not be created, so the app does not start. See `logs seed`.
 
 The emulator accepts any credentials and region, so it cannot show whether yours would work on real S3.

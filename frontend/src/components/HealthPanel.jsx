@@ -16,7 +16,7 @@ export default function HealthPanel({ health, loading, error }) {
   const vacuumOld = !last_vacuum
 
   return (
-    <div data-testid="table-health" style={s.card}>
+    <div style={s.card}>
       <div style={s.cardTitle}>◈ vacuum &amp; checkpoint health</div>
 
       <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8, marginBottom: 12 }}>
