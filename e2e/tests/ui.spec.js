@@ -144,6 +144,23 @@ for (const slow of ['history', 'info']) {
   })
 }
 
+for (const v of ['abc', '', '-1', '1.5', '1e1']) {
+  test(`an invalid version in a link is ignored: "${v}"`, async ({ page }) => {
+    await page.goto(`/?${new URLSearchParams({ path: ORDERS, v })}`)
+    await expectSelected(page, LATEST)
+  })
+}
+
+test('a link to commit 0 works', async ({ page }) => {
+  await page.goto(`/?${new URLSearchParams({ path: ORDERS, v: '0' })}`)
+  await expectSelected(page, 0)
+})
+
+test('a link to a commit that is not in the history says so', async ({ page }) => {
+  await page.goto(`/?${new URLSearchParams({ path: ORDERS, v: '999' })}`)
+  await expect(page.getByTestId('commit-detail')).toContainText('v999 is not in the loaded history (v0 to v13)')
+})
+
 test('a refresh keeps the current timeline page', async ({ page }) => {
   await loadOrders(page)
   await timeline(page).getByRole('button', { name: 'next' }).click()

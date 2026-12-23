@@ -43,6 +43,12 @@ function getRecent() {
   try { return JSON.parse(localStorage.getItem('lakescope_recent') || '[]') } catch { return [] }
 }
 
+/** The commit version in a link, or null if it is missing or not a version number. */
+function versionFromUrl() {
+  const v = new URLSearchParams(window.location.search).get('v') ?? ''
+  return /^\d+$/.test(v) && Number.isSafeInteger(Number(v)) ? Number(v) : null
+}
+
 const SHORTCUTS = [
   ['⌘K', 'Focus path input'],
   ['⌘B', 'Toggle S3 browser'],
@@ -107,10 +113,7 @@ export default function App() {
 
   // Initialise from URL so refreshing and sharing links work
   const [path, setPath] = useState(() => new URLSearchParams(window.location.search).get('path') || '')
-  const [selectedV, setSelectedV] = useState(() => {
-    const v = new URLSearchParams(window.location.search).get('v')
-    return v !== null ? Number(v) : null
-  })
+  const [selectedV, setSelectedV] = useState(versionFromUrl)
   const [filter, setFilter] = useState(() => new URLSearchParams(window.location.search).get('op') || 'ALL')
   const [sidebarOpen, setSidebarOpen] = useState(false)
   const [showShortcuts, setShowShortcuts] = useState(false)

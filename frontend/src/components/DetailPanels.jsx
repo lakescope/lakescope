@@ -16,7 +16,11 @@ export function CommitDetail({ commits, selectedV }) {
       </div>
 
       {!c ? (
-        <div style={{ color: 'var(--muted)', fontSize: 13 }}>select a commit to view details</div>
+        <div style={{ color: 'var(--muted)', fontSize: 13 }}>
+          {selectedV != null && commits?.length
+            ? `v${selectedV} is not in the loaded history (v${commits.at(-1).version} to v${commits[0].version})`
+            : 'select a commit to view details'}
+        </div>
       ) : (
         <>
           {/* Operation + timestamp header */}
