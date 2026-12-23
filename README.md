@@ -2,6 +2,24 @@
 
 Delta Lake transaction log visualizer — reads directly from `_delta_log/` via **delta-rs** + **boto3**. No Spark required.
 
+[![LakeScope demo: browsing S3, checking file sizes and table health, and finding a delete in the commit history](docs/demo.gif)](docs/demo.mp4)
+
+*40-second tour with fictional sample data. Click it for the [full-quality video](docs/demo.mp4).*
+
+## Why LakeScope
+
+A Delta table's transaction log records everything that happened to it, but as raw JSON and Parquet files. LakeScope turns it into one page that answers questions such as:
+
+| Question | Where to look |
+|---|---|
+| Why are queries on this table getting slower? | File count over versions and file-size distribution show small files piling up |
+| Is maintenance actually running? | The health panel shows the last OPTIMIZE, VACUUM and checkpoint |
+| Rows are missing. What happened? | Filter the timeline to deletes to see when it ran, which job or user ran it, and its predicate |
+| Is the data fresh? | The freshness card shows the time since the last data change |
+| What does the table look like now? | The schema panel lists columns, types and generated-column expressions |
+
+To show a colleague what you found, send them the URL: it opens the same table and commit.
+
 ## Features
 
 - Commit history timeline with operation filtering
