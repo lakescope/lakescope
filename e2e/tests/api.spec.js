@@ -58,10 +58,8 @@ test.describe('broken: checkpoint unreadable, so the JSON log is read', () => {
 
   test('history', async ({ request }) => {
     const commits = await getJson(request, 'history', { path: BROKEN })
-    // Version 0 is left out on purpose: the fallback currently omits it, which is a bug to fix separately
-    const newest = commits.filter(c => c.version > 0)
-    expect(newest.map(c => c.operation)).toEqual(OPERATIONS.slice(0, LATEST))
-    expect(newest.map(c => c.version)).toEqual(OPERATIONS.slice(0, LATEST).map((_, i) => LATEST - i))
+    expect(commits.map(c => c.operation)).toEqual(OPERATIONS)
+    expect(commits.map(c => c.version)).toEqual(OPERATIONS.map((_, i) => LATEST - i))
   })
 
   test('schema', async ({ request }) => {

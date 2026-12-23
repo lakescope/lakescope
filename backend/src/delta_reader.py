@@ -170,8 +170,8 @@ class DeltaReader:
 
     def _list_log_versions(self, s3, from_version: int, max_results: int = 500) -> list[int]:
         """List _delta_log/*.json version numbers at or after from_version."""
-        # StartAfter is exclusive, so subtract 1 to include from_version itself
-        start_after = f"{self._log_prefix}{max(0, from_version - 1):020d}.json"
+        # StartAfter is exclusive. Without the .json suffix this sorts before from_version's own file
+        start_after = f"{self._log_prefix}{from_version:020d}"
         versions: list[int] = []
         pag = s3.get_paginator("list_objects_v2")
         for page in pag.paginate(
