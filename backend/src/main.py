@@ -5,7 +5,7 @@ import boto3
 from botocore.config import Config as BotoConfig
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
-from src.delta_reader import DeltaReader
+from src.delta_reader import CommitTooLarge, DeltaReader
 from src.s3_paths import (
     BucketNotAllowed,
     InvalidPath,
@@ -52,6 +52,8 @@ def _respond(action: str, fn: Callable[[], T]) -> T:
         raise HTTPException(status_code=400, detail=str(e))
     except BucketNotAllowed as e:
         raise HTTPException(status_code=403, detail=str(e))
+    except CommitTooLarge as e:
+        raise HTTPException(status_code=500, detail=str(e))
     except BaseException as e:
         # Panics in delta-rs derive from BaseException and have no importable class
         if not isinstance(e, Exception) and type(e).__name__ != "PanicException":

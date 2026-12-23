@@ -1,11 +1,9 @@
 """Request validation, error responses and work limits."""
-import json
-
 import pytest
 from conftest import BROKEN_CHECKPOINT_TABLE, BUCKET, TABLE
 
 from src import delta_reader, main
-from src.delta_reader import DeltaReader
+from src.delta_reader import CommitTooLarge, DeltaReader
 
 TABLE_ENDPOINTS = ["info", "history", "schema", "files", "health"]
 
@@ -123,8 +121,64 @@ def test_log_listing_is_capped(s3, monkeypatch):
     assert len(reader._list_log_versions(s3, from_version=0)) == 2
 
 
-def test_oversized_log_file_is_skipped(s3, monkeypatch):
+def _mark_too_large(monkeypatch, *too_large):
+    original = DeltaReader._read_log_json
+
+    def read(self, s3, version):
+        if version not in too_large:
+            return original(self, s3, version)
+        with monkeypatch.context() as m:
+            m.setattr(delta_reader, "MAX_LOG_FILE_BYTES", 10)
+            return original(self, s3, version)
+
+    monkeypatch.setattr(DeltaReader, "_read_log_json", read)
+
+
+def test_oversized_log_file_is_not_treated_as_empty(s3, monkeypatch):
     reader = DeltaReader(TABLE, None, "us-east-1")
-    assert json.dumps(reader._read_log_json(s3, 0)) != "[]"
+    assert reader._read_log_json(s3, 0)
     monkeypatch.setattr(delta_reader, "MAX_LOG_FILE_BYTES", 10)
-    assert reader._read_log_json(s3, 0) == []
+    with pytest.raises(CommitTooLarge):
+        reader._read_log_json(s3, 0)
+
+
+@pytest.mark.parametrize("endpoint", ["info", "schema"])
+def test_metadata_is_not_read_past_an_oversized_commit(client, monkeypatch, endpoint):
+    _mark_too_large(monkeypatch, 4)
+    res = client.get(f"/api/{endpoint}", params={"path": BROKEN_CHECKPOINT_TABLE})
+    assert res.status_code == 500
+    assert "Commit 4 is too large to read" in res.json()["detail"]
+
+
+def test_oversized_commit_older_than_the_metadata_is_harmless(monkeypatch):
+    reader = DeltaReader(TABLE, None, "us-east-1")
+
+    def read(s3, version):
+        if version == 1:
+            raise CommitTooLarge(version)
+        return [{"metaData": {"id": version}}]
+
+    monkeypatch.setattr(reader, "_get_checkpoint_version", lambda s3: None)
+    monkeypatch.setattr(reader, "_list_log_versions", lambda *a, **k: [0, 1, 2])
+    monkeypatch.setattr(reader, "_read_log_json", read)
+    assert reader._find_metadata_from_s3(None) == {"id": 2}
+
+
+def test_history_lists_oversized_commits(client, monkeypatch):
+    _mark_too_large(monkeypatch, 3)
+    res = client.get("/api/history", params={"path": BROKEN_CHECKPOINT_TABLE})
+    assert res.status_code == 200
+    commits = {c["version"]: c for c in res.json()}
+    assert list(commits)[:3] == [4, 3, 2]
+    assert commits[3]["operation"] == "NOT READ"
+    assert commits[3].keys() == commits[4].keys()
+    assert commits[4]["operation"] != "NOT READ"
+
+
+def test_health_reports_oversized_commits(client, monkeypatch):
+    params = {"path": BROKEN_CHECKPOINT_TABLE}
+    assert client.get("/api/health", params=params).json()["commits_skipped"] == 0
+    _mark_too_large(monkeypatch, 4)
+    health = client.get("/api/health", params=params).json()
+    assert health["commits_skipped"] == 1
+    assert health["last_optimize"] is None
