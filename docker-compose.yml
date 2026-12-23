@@ -3,6 +3,8 @@ services:
     build: ./backend
     environment:
       DELTA_TABLE_PATH: ${DELTA_TABLE_PATH:-}
+      ALLOWED_BUCKETS: ${ALLOWED_BUCKETS:-}
+      ALLOWED_HOSTS: ${ALLOWED_HOSTS:-}
       AWS_REGION: ${AWS_REGION:-us-east-1}
       AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID}
       AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY}

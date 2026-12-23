@@ -8,6 +8,20 @@ import logging
 
 log = logging.getLogger("delta_reader")
 
+# Limits on the work a single request can cause
+MAX_HEALTH_COMMITS = 1000               # newest commits searched for vacuum/optimize/schema changes
+MAX_LOG_OBJECTS = 20_000                # objects listed under _delta_log/
+MAX_LOG_FILE_BYTES = 64 * 1024 * 1024   # size of one JSON commit file read by the fallback
+
+
+class CommitTooLarge(Exception):
+    """A commit file is over MAX_LOG_FILE_BYTES. The message is safe to return to clients."""
+
+    def __init__(self, version: int):
+        super().__init__(
+            f"Commit {version} is too large to read, so the current table metadata cannot be determined"
+        )
+
 
 def _resolve_storage_options(profile: Optional[str], region: str) -> dict:
     access_key = os.getenv("AWS_ACCESS_KEY_ID")
@@ -19,8 +33,6 @@ def _resolve_storage_options(profile: Optional[str], region: str) -> dict:
             "AWS_ACCESS_KEY_ID": access_key,
             "AWS_SECRET_ACCESS_KEY": secret_key,
             "AWS_REGION": region,
-            # S3 lacks atomic rename; delta-rs requires this flag to write on S3
-            "AWS_S3_ALLOW_UNSAFE_RENAME": "true",
         }
         token = os.getenv("AWS_SESSION_TOKEN")
         if token:
@@ -40,8 +52,6 @@ def _resolve_storage_options(profile: Optional[str], region: str) -> dict:
         "AWS_ACCESS_KEY_ID": frozen.access_key,
         "AWS_SECRET_ACCESS_KEY": frozen.secret_key,
         "AWS_REGION": region,
-        # S3 lacks atomic rename; delta-rs requires this flag to write on S3
-        "AWS_S3_ALLOW_UNSAFE_RENAME": "true",
     }
     if frozen.token:
         opts["AWS_SESSION_TOKEN"] = frozen.token
@@ -133,10 +143,18 @@ class DeltaReader:
         )
 
     def _read_log_json(self, s3, version: int) -> list[dict]:
+        """Return a commit's actions. Raises CommitTooLarge so callers never mistake it for an empty commit."""
         key = f"{self._log_prefix}{version:020d}.json"
         try:
-            body = s3.get_object(Bucket=self.bucket, Key=key)["Body"].read().decode("utf-8")
+            obj = s3.get_object(Bucket=self.bucket, Key=key)
+            if obj["ContentLength"] > MAX_LOG_FILE_BYTES:
+                obj["Body"].close()
+                log.warning("Not reading commit %d: log file is %d bytes", version, obj["ContentLength"])
+                raise CommitTooLarge(version)
+            body = obj["Body"].read().decode("utf-8")
             return [json.loads(line) for line in body.splitlines() if line.strip()]
+        except CommitTooLarge:
+            raise
         except Exception:
             return []
 
@@ -160,6 +178,7 @@ class DeltaReader:
             Bucket=self.bucket,
             Prefix=self._log_prefix,
             StartAfter=start_after,
+            PaginationConfig={"MaxItems": MAX_LOG_OBJECTS},
         ):
             for obj in page.get("Contents", []):
                 fname = obj["Key"].split("/")[-1]
@@ -184,7 +203,10 @@ class DeltaReader:
         raise RuntimeError("Cannot determine table version: no .json files in _delta_log/")
 
     def _find_metadata_from_s3(self, s3) -> dict:
-        """Scan JSON log files to find the most recent metaData action."""
+        """Scan JSON log files to find the most recent metaData action.
+
+        Raises CommitTooLarge rather than skip a commit that may hold newer metadata.
+        """
         cp = self._get_checkpoint_version(s3)
         # Check recent files first (may contain schema change), then version 0 as fallback
         recent = self._list_log_versions(s3, from_version=max(0, (cp or 0)), max_results=100)
@@ -306,7 +328,11 @@ class DeltaReader:
 
         result = []
         for v in reversed(recent_versions):
-            actions = self._read_log_json(s3, v)
+            try:
+                actions = self._read_log_json(s3, v)
+            except CommitTooLarge:
+                result.append(_unread_commit(v))
+                continue
             ci = next((a.get("commitInfo") for a in actions if "commitInfo" in a), None)
             if not ci:
                 continue
@@ -378,8 +404,9 @@ class DeltaReader:
         try:
             actions = self._add_actions(dt)
         except Exception as e:
-            log.error("get_files: add actions failed: %s", e)
-            return {"files": [], "total": 0, "size_buckets": {}, "error": str(e)}
+            log.exception("get_files: add actions failed")
+            return {"files": [], "total": 0, "size_buckets": {},
+                    "error": "Could not read file stats. See the backend log for details."}
 
         paths = actions.get("path", [])
         sizes = actions.get("size_bytes", [])
@@ -417,7 +444,7 @@ class DeltaReader:
         try:
             dt = self._load()
             version = dt.version()
-            history = dt.history()
+            history = dt.history(limit=MAX_HEALTH_COMMITS)
         except Exception as e:
             if not _is_checkpoint_error(e):
                 raise
@@ -443,6 +470,8 @@ class DeltaReader:
             "current_version": version,
             "last_checkpoint_version": last_checkpoint,
             "versions_since_checkpoint": version - last_checkpoint,
+            "commits_searched": MAX_HEALTH_COMMITS,
+            "commits_skipped": 0,
             "last_vacuum": _fmt_health_entry(last_vacuum),
             "last_optimize": _fmt_health_entry(last_optimize),
             "last_schema_change": _fmt_health_entry(last_schema_change),
@@ -453,14 +482,23 @@ class DeltaReader:
         current_version = self._current_version_from_s3(s3)
         cp_version = self._get_checkpoint_version(s3) or (current_version // 10) * 10
 
-        # Scan all available JSON log files for health-relevant operations
-        versions = self._list_log_versions(s3, from_version=0, max_results=10000)
+        # Search only the newest commits; each one costs an S3 request
+        versions = self._list_log_versions(
+            s3,
+            from_version=max(0, current_version - MAX_HEALTH_COMMITS + 1),
+            max_results=MAX_HEALTH_COMMITS,
+        )
         last_vacuum = None
         last_optimize = None
         last_schema_change = None
+        commits_skipped = 0
 
         for v in reversed(versions):
-            actions = self._read_log_json(s3, v)
+            try:
+                actions = self._read_log_json(s3, v)
+            except CommitTooLarge:
+                commits_skipped += 1
+                continue
             ci = next((a.get("commitInfo") for a in actions if "commitInfo" in a), None)
             if not ci:
                 continue
@@ -485,10 +523,29 @@ class DeltaReader:
             "current_version": current_version,
             "last_checkpoint_version": last_checkpoint,
             "versions_since_checkpoint": current_version - last_checkpoint,
+            "commits_searched": MAX_HEALTH_COMMITS,
+            "commits_skipped": commits_skipped,
             "last_vacuum": _fmt_health_entry(last_vacuum),
             "last_optimize": _fmt_health_entry(last_optimize),
             "last_schema_change": _fmt_health_entry(last_schema_change),
         }
+
+
+def _unread_commit(version: int) -> dict:
+    """History entry for a commit whose log file is too large to read."""
+    return {
+        "version": version,
+        "timestamp": None,
+        "operation": "NOT READ",
+        "user": "unknown",
+        "num_added_files": None,
+        "num_removed_files": None,
+        "num_output_rows": None,
+        "num_deleted_rows": None,
+        "execution_time_ms": None,
+        "size_bytes": None,
+        "parameters": {"note": "Commit file is too large to read"},
+    }
 
 
 def _fmt_health_entry(h: Optional[dict]) -> Optional[dict]:
