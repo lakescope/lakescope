@@ -93,6 +93,37 @@ def _safe_int(d: dict, key: str) -> Optional[int]:
         return None
 
 
+def _metric(metrics: dict, *names: str) -> Optional[int]:
+    """Return the first of the named metrics that is present; 0 counts as present."""
+    return next((v for v in (_safe_int(metrics, n) for n in names) if v is not None), None)
+
+
+def _commit_metrics(commit: dict) -> dict:
+    """A commit's metrics for the history API. Names differ between Spark, delta-rs and operations.
+
+    A metric the commit does not report is None, which is not the same as 0.
+    """
+    metrics = commit.get("operationMetrics") or {}
+    return {
+        "num_added_files": _metric(
+            metrics,
+            "numFiles", "numAddedFiles", "numTargetFilesAdded", "numRestoredFiles",  # Spark
+            "num_added_files", "numFilesAdded", "num_target_files_added", "numRestoredFile",  # delta-rs
+        ),
+        "num_removed_files": _metric(
+            metrics,
+            "numRemovedFiles", "numTargetFilesRemoved",  # Spark
+            "num_removed_files", "numFilesRemoved", "num_target_files_removed", "numRemovedFile",  # delta-rs
+        ),
+        "num_output_rows": _metric(metrics, "numOutputRows", "num_output_rows", "num_added_rows"),
+        "num_deleted_rows": _metric(
+            metrics, "numDeletedRows", "numTargetRowsDeleted", "num_deleted_rows", "num_target_rows_deleted",
+        ),
+        "execution_time_ms": _metric(metrics, "executionTimeMs", "execution_time_ms"),
+        "size_bytes": _metric(metrics, "numOutputBytes"),
+    }
+
+
 def _iso_utc(epoch_ms: Optional[int]) -> Optional[str]:
     """delta-rs reports modification times as epoch milliseconds; the API returns ISO 8601 (UTC)."""
     if epoch_ms is None:
@@ -292,7 +323,6 @@ class DeltaReader:
             raw = dt.history(limit=limit)
             result = []
             for entry in raw:
-                metrics = entry.get("operationMetrics", {}) or {}
                 params = entry.get("operationParameters", {}) or {}
                 result.append({
                     "version": entry.get("version"),
@@ -304,12 +334,7 @@ class DeltaReader:
                         or entry.get("engineInfo")
                         or "unknown"
                     ),
-                    "num_added_files": _safe_int(metrics, "numFiles") or _safe_int(metrics, "numAddedFiles"),
-                    "num_removed_files": _safe_int(metrics, "numRemovedFiles"),
-                    "num_output_rows": _safe_int(metrics, "numOutputRows"),
-                    "num_deleted_rows": _safe_int(metrics, "numDeletedRows"),
-                    "execution_time_ms": _safe_int(metrics, "executionTimeMs"),
-                    "size_bytes": _safe_int(metrics, "numOutputBytes"),
+                    **_commit_metrics(entry),
                     "parameters": {k: str(v) for k, v in params.items()},
                 })
             log.info("get_history: returned %d commits", len(result))
@@ -336,7 +361,6 @@ class DeltaReader:
             ci = next((a.get("commitInfo") for a in actions if "commitInfo" in a), None)
             if not ci:
                 continue
-            metrics = ci.get("operationMetrics", {}) or {}
             params = ci.get("operationParameters", {}) or {}
             result.append({
                 "version": v,
@@ -348,12 +372,7 @@ class DeltaReader:
                     or ci.get("engineInfo")
                     or "unknown"
                 ),
-                "num_added_files": _safe_int(metrics, "numFiles") or _safe_int(metrics, "numAddedFiles"),
-                "num_removed_files": _safe_int(metrics, "numRemovedFiles"),
-                "num_output_rows": _safe_int(metrics, "numOutputRows"),
-                "num_deleted_rows": _safe_int(metrics, "numDeletedRows"),
-                "execution_time_ms": _safe_int(metrics, "executionTimeMs"),
-                "size_bytes": _safe_int(metrics, "numOutputBytes"),
+                **_commit_metrics(ci),
                 "parameters": {k: str(v) for k, v in params.items()},
             })
         log.info("get_history: S3 fallback returned %d commits", len(result))
