@@ -146,6 +146,7 @@ Open **http://localhost:5173**
 - **Hosts**: the API answers only to the host names `localhost` and `127.0.0.1`, plus any in `ALLOWED_HOSTS`. If you serve LakeScope under another name, add it there.
 - **Cross-origin requests**: the API sends no CORS headers, so web pages on other origins cannot read it. Use the UI's own proxy.
 - **Errors**: unexpected failures return a generic message; details are in the backend log.
+- **Timeouts**: if S3 cannot be reached or does not answer, requests normally return 504 within about 20 seconds.
 
 ## API
 

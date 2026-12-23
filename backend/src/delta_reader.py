@@ -1,6 +1,9 @@
 import json
 import boto3
 import os
+from botocore.config import Config as BotoConfig
+from botocore.exceptions import ConnectionError as BotoConnectionError
+from botocore.exceptions import ConnectTimeoutError, HTTPClientError, ReadTimeoutError
 from datetime import datetime, timezone
 from deltalake import DeltaTable
 from typing import Optional
@@ -12,6 +15,23 @@ log = logging.getLogger("delta_reader")
 MAX_HEALTH_COMMITS = 1000               # newest commits searched for vacuum/optimize/schema changes
 MAX_LOG_OBJECTS = 20_000                # objects listed under _delta_log/
 MAX_LOG_FILE_BYTES = 64 * 1024 * 1024   # size of one JSON commit file read by the fallback
+
+# Limits on waiting for S3, so an endpoint that accepts connections but never answers fails quickly.
+# botocore's defaults add up to about 5 minutes, delta-rs's to about 3.
+S3_CLIENT_CONFIG = BotoConfig(connect_timeout=5, read_timeout=10, retries={"total_max_attempts": 2})
+# First delta-rs request, which only checks that S3 answers
+DELTA_PROBE_OPTIONS = {"timeout": "10s", "retry_timeout": "5s"}
+# Reading the table. One request may take 30 s (the delta-rs default), as checkpoints can be large
+DELTA_READ_OPTIONS = {"timeout": "30s", "retry_timeout": "30s"}
+
+
+def is_s3_unreachable(e: BaseException) -> bool:
+    """Whether e means that S3 could not be reached or did not answer in time."""
+    if isinstance(e, (BotoConnectionError, HTTPClientError)):
+        return True
+    # delta-rs has no error class for this, only the text
+    msg = str(e)
+    return "operation timed out" in msg or "error sending request" in msg
 
 
 class CommitTooLarge(Exception):
@@ -63,9 +83,11 @@ def _auto_region(bucket: str, profile: Optional[str]) -> str:
         kwargs = {}
         if profile:
             kwargs["profile_name"] = profile
-        s3 = boto3.Session(**kwargs).client("s3", region_name="us-east-1")
+        s3 = boto3.Session(**kwargs).client("s3", region_name="us-east-1", config=S3_CLIENT_CONFIG)
         loc = s3.get_bucket_location(Bucket=bucket)["LocationConstraint"]
         return loc or "us-east-1"
+    except (ConnectTimeoutError, ReadTimeoutError):
+        raise  # the requests that follow would only wait again
     except Exception as e:
         log.warning("Could not auto-detect region: %s — defaulting to us-east-1", e)
         return "us-east-1"
@@ -150,7 +172,13 @@ class DeltaReader:
 
     def _load(self) -> DeltaTable:
         opts = _resolve_storage_options(self.profile, self.region)
-        return DeltaTable(self.path, storage_options=opts)
+        try:
+            DeltaTable.is_deltatable(self.path, storage_options=opts | DELTA_PROBE_OPTIONS)
+        except Exception as e:
+            if is_s3_unreachable(e):
+                raise
+            # Anything else is reported by the actual read below
+        return DeltaTable(self.path, storage_options=opts | DELTA_READ_OPTIONS)
 
     def _add_actions(self, dt: DeltaTable) -> dict:
         log.info("Reading add actions from checkpoint...")
@@ -168,6 +196,7 @@ class DeltaReader:
         return boto3.client(
             "s3",
             region_name=self.region,
+            config=S3_CLIENT_CONFIG,
             aws_access_key_id=opts.get("AWS_ACCESS_KEY_ID"),
             aws_secret_access_key=opts.get("AWS_SECRET_ACCESS_KEY"),
             aws_session_token=opts.get("AWS_SESSION_TOKEN"),
@@ -186,7 +215,9 @@ class DeltaReader:
             return [json.loads(line) for line in body.splitlines() if line.strip()]
         except CommitTooLarge:
             raise
-        except Exception:
+        except Exception as e:
+            if is_s3_unreachable(e):
+                raise  # not an empty commit, and the next one would wait just as long
             return []
 
     def _get_checkpoint_version(self, s3) -> Optional[int]:
@@ -196,7 +227,9 @@ class DeltaReader:
                 Key=f"{self._log_prefix}_last_checkpoint",
             )["Body"].read()
             return json.loads(body).get("version")
-        except Exception:
+        except Exception as e:
+            if is_s3_unreachable(e):
+                raise
             return None
 
     def _list_log_versions(self, s3, from_version: int, max_results: int = 500) -> list[int]:

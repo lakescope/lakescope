@@ -2,10 +2,9 @@ import os
 import logging
 from typing import Annotated, Callable, TypeVar
 import boto3
-from botocore.config import Config as BotoConfig
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
-from src.delta_reader import CommitTooLarge, DeltaReader
+from src.delta_reader import S3_CLIENT_CONFIG, CommitTooLarge, DeltaReader, is_s3_unreachable
 from src.s3_paths import (
     BucketNotAllowed,
     InvalidPath,
@@ -59,6 +58,8 @@ def _respond(action: str, fn: Callable[[], T]) -> T:
         if not isinstance(e, Exception) and type(e).__name__ != "PanicException":
             raise
         log.exception("%s failed", action)
+        if is_s3_unreachable(e):
+            raise HTTPException(status_code=504, detail=f"{action} failed: S3 did not respond. Try again later.")
     raise HTTPException(status_code=500, detail=f"{action} failed. See the backend log for details.")
 
 
@@ -115,8 +116,7 @@ def _browse(prefix: str) -> dict:
     token = os.getenv("AWS_SESSION_TOKEN")
     region = AWS_REGION or "us-east-1"
 
-    boto_cfg = BotoConfig(connect_timeout=5, read_timeout=15, retries={"max_attempts": 1})
-    s3_kwargs: dict = {"region_name": region, "config": boto_cfg}
+    s3_kwargs: dict = {"region_name": region, "config": S3_CLIENT_CONFIG}
     if access_key and secret_key:
         s3_kwargs["aws_access_key_id"] = access_key
         s3_kwargs["aws_secret_access_key"] = secret_key
