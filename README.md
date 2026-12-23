@@ -81,6 +81,8 @@ docker compose -f docker-compose.yml -f docker-compose.local.yml run --rm e2e
 
 This runs every end-to-end check of the API and the UI in a browser, and exits non-zero if any fails. The first run downloads a large browser image (about 3.6 GB on disk). A failed UI test leaves a screenshot and a trace in `e2e/artifacts/test-results/`; open the trace at [trace.playwright.dev](https://trace.playwright.dev), which reads the file in your browser. After changing the backend or frontend, run the start command again before testing; changes to the tests themselves are picked up automatically.
 
+Each run first runs the `seed` job again, which replaces the sample tables with fresh copies. Tests therefore also work right after restarting `s3`, but any change you made to the sample tables is lost.
+
 **View logs, reset the data, stop**
 
 ```bash
