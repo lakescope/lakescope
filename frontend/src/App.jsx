@@ -9,21 +9,31 @@ import HealthPanel from './components/HealthPanel.jsx'
 import FrequencyHeatmap, { freshnessInfo } from './components/FrequencyHeatmap.jsx'
 import S3Sidebar from './components/S3Sidebar.jsx'
 
+/** Loads data for a table. Data of another table, or from before a failed load, is never kept. */
 function useAsync(fn) {
   const [data, setData] = useState(null)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState(null)
+  const latest = useRef(null)
 
-  const run = useCallback(async (...args) => {
+  const run = useCallback(async (path) => {
+    const request = { path }
+    if (latest.current?.path !== path) setData(null)
+    latest.current = request
     setLoading(true)
     setError(null)
+    let result = null
+    let message = null
     try {
-      setData(await fn(...args))
+      result = await fn(path)
     } catch (e) {
-      setError(e.message)
-    } finally {
-      setLoading(false)
+      message = e.message
     }
+    // A newer request has replaced this one, perhaps for another table
+    if (latest.current !== request) return
+    setData(result)
+    setError(message)
+    setLoading(false)
   }, [])
 
   return { data, loading, error, run }
@@ -31,6 +41,12 @@ function useAsync(fn) {
 
 function getRecent() {
   try { return JSON.parse(localStorage.getItem('lakescope_recent') || '[]') } catch { return [] }
+}
+
+/** The commit version in a link, or null if it is missing or not a version number. */
+function versionFromUrl() {
+  const v = new URLSearchParams(window.location.search).get('v') ?? ''
+  return /^\d+$/.test(v) && Number.isSafeInteger(Number(v)) ? Number(v) : null
 }
 
 const SHORTCUTS = [
@@ -46,6 +62,8 @@ const SHORTCUTS = [
 function ShortcutsOverlay({ onClose }) {
   return (
     <div
+      role="dialog"
+      aria-label="Keyboard shortcuts"
       onClick={onClose}
       style={{
         position: 'fixed', inset: 0, zIndex: 2000,
@@ -95,10 +113,7 @@ export default function App() {
 
   // Initialise from URL so refreshing and sharing links work
   const [path, setPath] = useState(() => new URLSearchParams(window.location.search).get('path') || '')
-  const [selectedV, setSelectedV] = useState(() => {
-    const v = new URLSearchParams(window.location.search).get('v')
-    return v !== null ? Number(v) : null
-  })
+  const [selectedV, setSelectedV] = useState(versionFromUrl)
   const [filter, setFilter] = useState(() => new URLSearchParams(window.location.search).get('op') || 'ALL')
   const [sidebarOpen, setSidebarOpen] = useState(false)
   const [showShortcuts, setShowShortcuts] = useState(false)

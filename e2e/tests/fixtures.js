@@ -1,0 +1,21 @@
+import { test as base, expect } from '@playwright/test'
+
+// The sample tables, as built by backend/sample_data/tables.py
+export const ORDERS = 's3://lake/team/orders.delta'
+export const BROKEN = 's3://lake/team/broken.delta'
+export const MISSING = 's3://lake/team/missing.delta'
+export const LATEST = 13
+export const OPERATIONS = [
+  'WRITE', 'VACUUM END', 'VACUUM START', 'OPTIMIZE', ...Array(10).fill('WRITE'),
+]
+
+export const test = base.extend({
+  // The page loads Google Fonts; keep the tests independent of the internet
+  context: async ({ context, baseURL }, use) => {
+    const { origin } = new URL(baseURL)
+    await context.route(url => url.origin !== origin, route => route.abort())
+    await use(context)
+  },
+})
+
+export { expect }

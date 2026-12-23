@@ -1,0 +1,65 @@
+"""The sample Delta tables, shared by the backend tests and the local Compose setup.
+
+Development only: this package needs the dev dependencies and is not part of the production image.
+"""
+from pathlib import Path
+
+import pyarrow as pa
+from deltalake import DeltaTable, write_deltalake
+
+BUCKET = "lake"
+ORDERS_KEY = "team/orders.delta"
+BROKEN_KEY = "team/broken.delta"
+
+
+def _append_orders(table: Path, i: int) -> None:
+    write_deltalake(
+        str(table),
+        pa.table({"id": [i, i + 100], "day": ["mon", "tue"]}),
+        mode="append",
+        partition_by=["day"],
+        name="orders",
+    )
+
+
+def build_orders(table: Path) -> None:
+    """Write the orders table to a local folder.
+
+    Versions 0-9 are WRITE, 10 OPTIMIZE, 11 VACUUM START, 12 VACUUM END (with a checkpoint), 13 WRITE.
+    That leaves 4 live files (2 per partition) holding 22 rows.
+    """
+    for i in range(10):
+        _append_orders(table, i)
+    DeltaTable(str(table)).optimize.compact()
+    DeltaTable(str(table)).vacuum(retention_hours=0, dry_run=False, enforce_retention_duration=False)
+    DeltaTable(str(table)).create_checkpoint()
+    _append_orders(table, 10)
+
+
+def break_checkpoint(table: Path) -> None:
+    """Make the table's checkpoint unreadable, so LakeScope falls back to the JSON log."""
+    checkpoints = list((table / "_delta_log").glob("*.checkpoint.parquet"))
+    if not checkpoints:
+        raise RuntimeError(f"No checkpoint to break in {table}")
+    for checkpoint in checkpoints:
+        checkpoint.write_bytes(b"not a parquet file")
+
+
+def upload(s3, table: Path, bucket: str, key: str) -> None:
+    """Upload a local table, replacing whatever is already stored under the key."""
+    for page in s3.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=f"{key}/"):
+        for obj in page.get("Contents", []):
+            s3.delete_object(Bucket=bucket, Key=obj["Key"])
+    for f in sorted(table.rglob("*")):
+        if f.is_file():
+            s3.upload_file(str(f), bucket, f"{key}/{f.relative_to(table).as_posix()}")
+
+
+def seed(s3, workdir: Path) -> None:
+    """Create the bucket and both tables. Safe to repeat: existing sample tables are replaced."""
+    s3.create_bucket(Bucket=BUCKET)
+    table = workdir / "orders.delta"
+    build_orders(table)
+    upload(s3, table, BUCKET, ORDERS_KEY)
+    break_checkpoint(table)
+    upload(s3, table, BUCKET, BROKEN_KEY)

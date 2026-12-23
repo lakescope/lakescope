@@ -22,7 +22,7 @@ export default function PathBar({ info, currentPath, onPathChange, onRefresh, on
   const isLoad = inputVal.trim() !== currentPath
 
   return (
-    <div style={{
+    <div data-testid="path-bar" style={{
       display: 'flex', alignItems: 'center', gap: 10,
       padding: '12px 20px',
       background: 'linear-gradient(135deg, #0d1117 0%, #161b22 100%)',
@@ -44,6 +44,7 @@ export default function PathBar({ info, currentPath, onPathChange, onRefresh, on
           value={inputVal}
           onChange={e => setInputVal(e.target.value)}
           placeholder="s3://bucket/path/to/table.delta"
+          aria-label="Table path"
           disabled={loading}
           style={{
             flex: 1, background: 'transparent', border: 'none', outline: 'none',

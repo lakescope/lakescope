@@ -76,7 +76,7 @@ export default function HealthPanel({ health, loading, error }) {
 
 function SmallMetric({ label, value, sub, accent }) {
   return (
-    <div style={{
+    <div data-testid={`health-${label.replace(/ /g, '-')}`} style={{
       position: 'relative',
       background: 'linear-gradient(135deg, var(--surface2) 0%, var(--surface3) 100%)',
       borderRadius: 'var(--radius)',

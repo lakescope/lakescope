@@ -9,14 +9,18 @@ export function CommitDetail({ commits, selectedV }) {
     : null
 
   return (
-    <div style={s.card}>
+    <div data-testid="commit-detail" style={s.card}>
       <div style={s.cardTitle}>
         ◈ commit detail
         {c && <span style={{ fontFamily: 'var(--font-mono)', color: 'var(--teal)', marginLeft: 4 }}>v{c.version}</span>}
       </div>
 
       {!c ? (
-        <div style={{ color: 'var(--muted)', fontSize: 13 }}>select a commit to view details</div>
+        <div style={{ color: 'var(--muted)', fontSize: 13 }}>
+          {selectedV != null && commits?.length
+            ? `v${selectedV} is not in the loaded history (v${commits.at(-1).version} to v${commits[0].version})`
+            : 'select a commit to view details'}
+        </div>
       ) : (
         <>
           {/* Operation + timestamp header */}
@@ -81,7 +85,7 @@ function MetaItem({ label, value }) {
 export function SchemaPanel({ schema, loading, error }) {
   const generatedCount = schema?.filter(f => f.generated_expression).length ?? 0
   return (
-    <div style={s.card}>
+    <div data-testid="schema" style={s.card}>
       <div style={{ ...s.cardTitle, justifyContent: 'space-between' }}>
         <span>◈ schema</span>
         {generatedCount > 0 && (

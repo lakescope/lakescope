@@ -61,7 +61,7 @@ export function OpBadge({ op }) {
 export function Metric({ label, value, sub, accent, tooltip }) {
   const [tipVisible, setTipVisible] = useState(false)
   return (
-    <div style={{
+    <div data-testid={`metric-${label.replace(/ /g, '-')}`} style={{
       position: 'relative',
       background: 'linear-gradient(135deg, var(--surface2) 0%, var(--surface3) 100%)',
       borderRadius: 'var(--radius)',
@@ -131,7 +131,7 @@ export function Spinner() {
 
 export function ErrorBox({ msg }) {
   return (
-    <div style={{
+    <div data-testid="error" style={{
       background: 'var(--red-dim)',
       border: '1px solid var(--red)',
       borderRadius: 'var(--radius)', padding: '12px 16px',

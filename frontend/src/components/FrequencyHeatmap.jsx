@@ -29,58 +29,62 @@ function fmtRelative(ts) {
   return `${Math.floor(days / 30)}mo ago`
 }
 
+/** Group commits into weeks of UTC days, the same days as the timestamps in the timeline. */
+function buildHeatmap(commits) {
+  if (!commits || !commits.length) return { grid: [], months: [], totalCommits: 0, activeDays: 0 }
+
+  const counts = {}
+  for (const c of commits) {
+    if (!c.timestamp) continue
+    const day = new Date(c.timestamp).toISOString().slice(0, 10)
+    counts[day] = (counts[day] || 0) + 1
+  }
+
+  const today = new Date()
+  today.setUTCHours(0, 0, 0, 0)
+
+  // Start on the Sunday 52 weeks back
+  const start = new Date(today)
+  start.setUTCDate(start.getUTCDate() - 364 - start.getUTCDay())
+
+  const monthOf = date => date.toLocaleString('en', { month: 'short', timeZone: 'UTC' })
+  const weeks = []
+  const monthLabels = []
+  const cur = new Date(start)
+
+  while (cur <= today) {
+    const week = []
+    const weekStart = new Date(cur)
+
+    for (let d = 0; d < 7; d++) {
+      if (cur > today) {
+        week.push({ date: null, count: 0 })
+      } else {
+        const dateStr = cur.toISOString().slice(0, 10)
+        week.push({ date: dateStr, count: counts[dateStr] || 0 })
+      }
+      cur.setUTCDate(cur.getUTCDate() + 1)
+    }
+
+    const month = monthOf(weekStart)
+    const prev = new Date(weekStart)
+    prev.setUTCDate(prev.getUTCDate() - 7)
+    if (month !== monthOf(prev)) {
+      monthLabels.push({ weekIdx: weeks.length, label: month })
+    }
+
+    weeks.push(week)
+  }
+
+  const activeDays = Object.values(counts).filter(v => v > 0).length
+
+  return { grid: weeks, months: monthLabels, totalCommits: commits.length, activeDays }
+}
+
 export default function FrequencyHeatmap({ commits }) {
   const [tooltip, setTooltip] = useState(null)
 
-  const { grid, months, totalCommits, activeDays } = useMemo(() => {
-    if (!commits || !commits.length) return { grid: [], months: [], totalCommits: 0, activeDays: 0 }
-
-    const counts = {}
-    for (const c of commits) {
-      if (!c.timestamp) continue
-      const day = new Date(c.timestamp).toISOString().slice(0, 10)
-      counts[day] = (counts[day] || 0) + 1
-    }
-
-    const today = new Date()
-    today.setHours(0, 0, 0, 0)
-
-    // Start on the Sunday 52 weeks back
-    const start = new Date(today)
-    start.setDate(start.getDate() - 364 - start.getDay())
-
-    const weeks = []
-    const monthLabels = []
-    const cur = new Date(start)
-
-    while (cur <= today) {
-      const week = []
-      const weekStart = new Date(cur)
-
-      for (let d = 0; d < 7; d++) {
-        if (cur > today) {
-          week.push({ date: null, count: 0 })
-        } else {
-          const dateStr = cur.toISOString().slice(0, 10)
-          week.push({ date: dateStr, count: counts[dateStr] || 0 })
-        }
-        cur.setDate(cur.getDate() + 1)
-      }
-
-      const month = weekStart.toLocaleString('en', { month: 'short' })
-      const prev = new Date(weekStart)
-      prev.setDate(prev.getDate() - 7)
-      if (month !== prev.toLocaleString('en', { month: 'short' })) {
-        monthLabels.push({ weekIdx: weeks.length, label: month })
-      }
-
-      weeks.push(week)
-    }
-
-    const activeDays = Object.values(counts).filter(v => v > 0).length
-
-    return { grid: weeks, months: monthLabels, totalCommits: commits.length, activeDays }
-  }, [commits])
+  const { grid, months, totalCommits, activeDays } = useMemo(() => buildHeatmap(commits), [commits])
 
   if (!commits) return null
 
@@ -124,6 +128,8 @@ export default function FrequencyHeatmap({ commits }) {
               {week.map((cell, di) => (
                 <div
                   key={di}
+                  data-testid={cell.date ? 'heatmap-day' : undefined}
+                  data-date={cell.date}
                   onMouseEnter={e => {
                     e.currentTarget.style.transform = 'scale(1.4)'
                     if (cell.date) setTooltip({ date: cell.date, count: cell.count, x: e.clientX, y: e.clientY })

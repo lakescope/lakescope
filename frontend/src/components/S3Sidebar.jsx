@@ -53,7 +53,7 @@ export default function S3Sidebar({ currentPath, onSelect, onClose }) {
   const isActive = (t) => t.replace(/\/$/, '') === (currentPath || '').replace(/\/$/, '')
 
   return (
-    <div style={{
+    <div data-testid="s3-browser" style={{
       width: 264, flexShrink: 0,
       height: '100vh', position: 'sticky', top: 0,
       background: 'linear-gradient(180deg, #0a0e17 0%, #070b10 100%)',
@@ -95,6 +95,7 @@ export default function S3Sidebar({ currentPath, onSelect, onClose }) {
           value={inputVal}
           onChange={e => setInputVal(e.target.value)}
           placeholder="s3://bucket/"
+          aria-label="Bucket prefix"
           style={{
             flex: 1, minWidth: 0,
             background: 'var(--surface2)', border: '1px solid var(--border2)',

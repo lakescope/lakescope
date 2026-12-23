@@ -111,7 +111,7 @@ def test_health_fallback_reads_only_the_newest_commits(client, monkeypatch):
     monkeypatch.setattr(delta_reader, "MAX_HEALTH_COMMITS", 2)
     res = client.get("/api/health", params={"path": BROKEN_CHECKPOINT_TABLE})
     assert res.status_code == 200
-    assert read == [4, 3]
+    assert read == [13, 12]
     assert res.json()["commits_searched"] == 2
 
 
@@ -144,10 +144,10 @@ def test_oversized_log_file_is_not_treated_as_empty(s3, monkeypatch):
 
 @pytest.mark.parametrize("endpoint", ["info", "schema"])
 def test_metadata_is_not_read_past_an_oversized_commit(client, monkeypatch, endpoint):
-    _mark_too_large(monkeypatch, 4)
+    _mark_too_large(monkeypatch, 13)
     res = client.get(f"/api/{endpoint}", params={"path": BROKEN_CHECKPOINT_TABLE})
     assert res.status_code == 500
-    assert "Commit 4 is too large to read" in res.json()["detail"]
+    assert "Commit 13 is too large to read" in res.json()["detail"]
 
 
 def test_oversized_commit_older_than_the_metadata_is_harmless(monkeypatch):
@@ -165,20 +165,20 @@ def test_oversized_commit_older_than_the_metadata_is_harmless(monkeypatch):
 
 
 def test_history_lists_oversized_commits(client, monkeypatch):
-    _mark_too_large(monkeypatch, 3)
+    _mark_too_large(monkeypatch, 12)
     res = client.get("/api/history", params={"path": BROKEN_CHECKPOINT_TABLE})
     assert res.status_code == 200
     commits = {c["version"]: c for c in res.json()}
-    assert list(commits)[:3] == [4, 3, 2]
-    assert commits[3]["operation"] == "NOT READ"
-    assert commits[3].keys() == commits[4].keys()
-    assert commits[4]["operation"] != "NOT READ"
+    assert list(commits)[:3] == [13, 12, 11]
+    assert commits[12]["operation"] == "NOT READ"
+    assert commits[12].keys() == commits[13].keys()
+    assert commits[13]["operation"] != "NOT READ"
 
 
 def test_health_reports_oversized_commits(client, monkeypatch):
     params = {"path": BROKEN_CHECKPOINT_TABLE}
     assert client.get("/api/health", params=params).json()["commits_skipped"] == 0
-    _mark_too_large(monkeypatch, 4)
+    _mark_too_large(monkeypatch, 10)  # the OPTIMIZE commit
     health = client.get("/api/health", params=params).json()
     assert health["commits_skipped"] == 1
     assert health["last_optimize"] is None

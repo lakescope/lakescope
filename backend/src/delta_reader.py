@@ -1,6 +1,9 @@
 import json
 import boto3
 import os
+from botocore.config import Config as BotoConfig
+from botocore.exceptions import ConnectionError as BotoConnectionError
+from botocore.exceptions import ConnectTimeoutError, HTTPClientError, ReadTimeoutError
 from datetime import datetime, timezone
 from deltalake import DeltaTable
 from typing import Optional
@@ -12,6 +15,23 @@ log = logging.getLogger("delta_reader")
 MAX_HEALTH_COMMITS = 1000               # newest commits searched for vacuum/optimize/schema changes
 MAX_LOG_OBJECTS = 20_000                # objects listed under _delta_log/
 MAX_LOG_FILE_BYTES = 64 * 1024 * 1024   # size of one JSON commit file read by the fallback
+
+# Limits on waiting for S3, so an endpoint that accepts connections but never answers fails quickly.
+# botocore's defaults add up to about 5 minutes, delta-rs's to about 3.
+S3_CLIENT_CONFIG = BotoConfig(connect_timeout=5, read_timeout=10, retries={"total_max_attempts": 2})
+# First delta-rs request, which only checks that S3 answers
+DELTA_PROBE_OPTIONS = {"timeout": "10s", "retry_timeout": "5s"}
+# Reading the table. One request may take 30 s (the delta-rs default), as checkpoints can be large
+DELTA_READ_OPTIONS = {"timeout": "30s", "retry_timeout": "30s"}
+
+
+def is_s3_unreachable(e: BaseException) -> bool:
+    """Whether e means that S3 could not be reached or did not answer in time."""
+    if isinstance(e, (BotoConnectionError, HTTPClientError)):
+        return True
+    # delta-rs has no error class for this, only the text
+    msg = str(e)
+    return "operation timed out" in msg or "error sending request" in msg
 
 
 class CommitTooLarge(Exception):
@@ -63,9 +83,11 @@ def _auto_region(bucket: str, profile: Optional[str]) -> str:
         kwargs = {}
         if profile:
             kwargs["profile_name"] = profile
-        s3 = boto3.Session(**kwargs).client("s3", region_name="us-east-1")
+        s3 = boto3.Session(**kwargs).client("s3", region_name="us-east-1", config=S3_CLIENT_CONFIG)
         loc = s3.get_bucket_location(Bucket=bucket)["LocationConstraint"]
         return loc or "us-east-1"
+    except (ConnectTimeoutError, ReadTimeoutError):
+        raise  # the requests that follow would only wait again
     except Exception as e:
         log.warning("Could not auto-detect region: %s — defaulting to us-east-1", e)
         return "us-east-1"
@@ -91,6 +113,37 @@ def _safe_int(d: dict, key: str) -> Optional[int]:
         return int(d[key])
     except Exception:
         return None
+
+
+def _metric(metrics: dict, *names: str) -> Optional[int]:
+    """Return the first of the named metrics that is present; 0 counts as present."""
+    return next((v for v in (_safe_int(metrics, n) for n in names) if v is not None), None)
+
+
+def _commit_metrics(commit: dict) -> dict:
+    """A commit's metrics for the history API. Names differ between Spark, delta-rs and operations.
+
+    A metric the commit does not report is None, which is not the same as 0.
+    """
+    metrics = commit.get("operationMetrics") or {}
+    return {
+        "num_added_files": _metric(
+            metrics,
+            "numFiles", "numAddedFiles", "numTargetFilesAdded", "numRestoredFiles",  # Spark
+            "num_added_files", "numFilesAdded", "num_target_files_added", "numRestoredFile",  # delta-rs
+        ),
+        "num_removed_files": _metric(
+            metrics,
+            "numRemovedFiles", "numTargetFilesRemoved",  # Spark
+            "num_removed_files", "numFilesRemoved", "num_target_files_removed", "numRemovedFile",  # delta-rs
+        ),
+        "num_output_rows": _metric(metrics, "numOutputRows", "num_output_rows", "num_added_rows"),
+        "num_deleted_rows": _metric(
+            metrics, "numDeletedRows", "numTargetRowsDeleted", "num_deleted_rows", "num_target_rows_deleted",
+        ),
+        "execution_time_ms": _metric(metrics, "executionTimeMs", "execution_time_ms"),
+        "size_bytes": _metric(metrics, "numOutputBytes"),
+    }
 
 
 def _iso_utc(epoch_ms: Optional[int]) -> Optional[str]:
@@ -119,7 +172,13 @@ class DeltaReader:
 
     def _load(self) -> DeltaTable:
         opts = _resolve_storage_options(self.profile, self.region)
-        return DeltaTable(self.path, storage_options=opts)
+        try:
+            DeltaTable.is_deltatable(self.path, storage_options=opts | DELTA_PROBE_OPTIONS)
+        except Exception as e:
+            if is_s3_unreachable(e):
+                raise
+            # Anything else is reported by the actual read below
+        return DeltaTable(self.path, storage_options=opts | DELTA_READ_OPTIONS)
 
     def _add_actions(self, dt: DeltaTable) -> dict:
         log.info("Reading add actions from checkpoint...")
@@ -137,6 +196,7 @@ class DeltaReader:
         return boto3.client(
             "s3",
             region_name=self.region,
+            config=S3_CLIENT_CONFIG,
             aws_access_key_id=opts.get("AWS_ACCESS_KEY_ID"),
             aws_secret_access_key=opts.get("AWS_SECRET_ACCESS_KEY"),
             aws_session_token=opts.get("AWS_SESSION_TOKEN"),
@@ -155,7 +215,9 @@ class DeltaReader:
             return [json.loads(line) for line in body.splitlines() if line.strip()]
         except CommitTooLarge:
             raise
-        except Exception:
+        except Exception as e:
+            if is_s3_unreachable(e):
+                raise  # not an empty commit, and the next one would wait just as long
             return []
 
     def _get_checkpoint_version(self, s3) -> Optional[int]:
@@ -165,13 +227,15 @@ class DeltaReader:
                 Key=f"{self._log_prefix}_last_checkpoint",
             )["Body"].read()
             return json.loads(body).get("version")
-        except Exception:
+        except Exception as e:
+            if is_s3_unreachable(e):
+                raise
             return None
 
     def _list_log_versions(self, s3, from_version: int, max_results: int = 500) -> list[int]:
         """List _delta_log/*.json version numbers at or after from_version."""
-        # StartAfter is exclusive, so subtract 1 to include from_version itself
-        start_after = f"{self._log_prefix}{max(0, from_version - 1):020d}.json"
+        # StartAfter is exclusive. Without the .json suffix this sorts before from_version's own file
+        start_after = f"{self._log_prefix}{from_version:020d}"
         versions: list[int] = []
         pag = s3.get_paginator("list_objects_v2")
         for page in pag.paginate(
@@ -292,7 +356,6 @@ class DeltaReader:
             raw = dt.history(limit=limit)
             result = []
             for entry in raw:
-                metrics = entry.get("operationMetrics", {}) or {}
                 params = entry.get("operationParameters", {}) or {}
                 result.append({
                     "version": entry.get("version"),
@@ -304,12 +367,7 @@ class DeltaReader:
                         or entry.get("engineInfo")
                         or "unknown"
                     ),
-                    "num_added_files": _safe_int(metrics, "numFiles") or _safe_int(metrics, "numAddedFiles"),
-                    "num_removed_files": _safe_int(metrics, "numRemovedFiles"),
-                    "num_output_rows": _safe_int(metrics, "numOutputRows"),
-                    "num_deleted_rows": _safe_int(metrics, "numDeletedRows"),
-                    "execution_time_ms": _safe_int(metrics, "executionTimeMs"),
-                    "size_bytes": _safe_int(metrics, "numOutputBytes"),
+                    **_commit_metrics(entry),
                     "parameters": {k: str(v) for k, v in params.items()},
                 })
             log.info("get_history: returned %d commits", len(result))
@@ -336,7 +394,6 @@ class DeltaReader:
             ci = next((a.get("commitInfo") for a in actions if "commitInfo" in a), None)
             if not ci:
                 continue
-            metrics = ci.get("operationMetrics", {}) or {}
             params = ci.get("operationParameters", {}) or {}
             result.append({
                 "version": v,
@@ -348,12 +405,7 @@ class DeltaReader:
                     or ci.get("engineInfo")
                     or "unknown"
                 ),
-                "num_added_files": _safe_int(metrics, "numFiles") or _safe_int(metrics, "numAddedFiles"),
-                "num_removed_files": _safe_int(metrics, "numRemovedFiles"),
-                "num_output_rows": _safe_int(metrics, "numOutputRows"),
-                "num_deleted_rows": _safe_int(metrics, "numDeletedRows"),
-                "execution_time_ms": _safe_int(metrics, "executionTimeMs"),
-                "size_bytes": _safe_int(metrics, "numOutputBytes"),
+                **_commit_metrics(ci),
                 "parameters": {k: str(v) for k, v in params.items()},
             })
         log.info("get_history: S3 fallback returned %d commits", len(result))

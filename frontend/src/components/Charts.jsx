@@ -1,26 +1,25 @@
 import React, { useEffect, useRef } from 'react'
 import { Chart } from 'chart.js/auto'
 import { s, Spinner, opStyle } from './ui.jsx'
+import { fileCounts } from '../fileCounts.js'
+
+/** A canvas cannot use CSS variables, so replace var(--name) with its value. */
+function canvasColor(color) {
+  const name = color.match(/^var\((--[\w-]+)\)$/)?.[1]
+  return name ? getComputedStyle(document.documentElement).getPropertyValue(name).trim() : color
+}
 
 export function FileCountChart({ commits, currentFileCount }) {
   const ref = useRef(null)
   const chartRef = useRef(null)
 
+  // Commits are newest first; the chart runs from oldest to newest
+  const counts = fileCounts(commits || [], currentFileCount).reverse()
+  const labels = (commits || []).map(c => `v${c.version}`).reverse()
+
   useEffect(() => {
     if (!commits || !ref.current) return
     if (chartRef.current) chartRef.current.destroy()
-
-    // Walk backwards from current real count to reconstruct file count at each version
-    const ordered = [...commits] // newest first
-    const anchor = currentFileCount ?? 0
-    let running = anchor
-    const reverseCounts = ordered.map(c => {
-      const count = running
-      running -= (c.num_added_files || 0) - (c.num_removed_files || 0)
-      return Math.max(0, count)
-    })
-    const counts = reverseCounts.reverse()
-    const labels = [...ordered].reverse().map(c => `v${c.version}`)
 
     chartRef.current = new Chart(ref.current, {
       type: 'line',
@@ -50,14 +49,21 @@ export function FileCountChart({ commits, currentFileCount }) {
       }
     })
     return () => chartRef.current?.destroy()
-  }, [commits])
+  }, [commits, currentFileCount])
 
   return (
-    <div style={s.card}>
+    <div data-testid="file-count" style={s.card}>
       <div style={s.cardTitle}>◈ file count over versions</div>
-      <div style={{ position: 'relative', height: 160 }}>
-        <canvas ref={ref} role="img" aria-label="Live file count per version">File count chart.</canvas>
-      </div>
+      {currentFileCount == null ? (
+        <div style={{ color: 'var(--muted)', fontSize: 12 }}>file count is not available for this table</div>
+      ) : (
+        <div style={{ position: 'relative', height: 160 }}>
+          {/* The text is for screen readers and tests; browsers show only the canvas */}
+          <canvas ref={ref} role="img" aria-label="Live file count per version">
+            {labels.map((label, i) => `${label}: ${counts[i] ?? 'unknown'}`).join(', ')}
+          </canvas>
+        </div>
+      )}
     </div>
   )
 }
@@ -84,7 +90,7 @@ export function OpsChart({ commits }) {
       type: 'doughnut',
       data: {
         labels,
-        datasets: [{ data: values, backgroundColor: colors.map(c => c + '99'), borderWidth: 0 }]
+        datasets: [{ data: values, backgroundColor: colors.map(c => canvasColor(c) + '99'), borderWidth: 0 }]
       },
       options: {
         responsive: true, maintainAspectRatio: false, cutout: '60%',
@@ -130,7 +136,7 @@ export function FileSizeChart({ filesData }) {
   const smallPct = Math.round(((buckets['<1MB'] || 0) + (buckets['1-10MB'] || 0)) / total * 100)
 
   return (
-    <div style={s.card}>
+    <div data-testid="file-sizes" style={s.card}>
       <div style={s.cardTitle}>◈ file size distribution</div>
       {entries.map(e => {
         const count = buckets[e.key] || 0
