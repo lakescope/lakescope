@@ -11,9 +11,10 @@ export default defineConfig({
   server: {
     host: '0.0.0.0',
     port: 5173,
+    // changeOrigin stays off so the backend can validate the browser's Host header
     proxy: {
-      '/api': { target: API_TARGET, changeOrigin: true },
-      '/health': { target: API_TARGET, changeOrigin: true },
+      '/api': { target: API_TARGET, changeOrigin: false },
+      '/health': { target: API_TARGET, changeOrigin: false },
     }
   }
 })

@@ -73,24 +73,31 @@ Open **http://localhost:5173**
 | `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` | — | Static credentials (takes priority over profile) |
 | `AWS_SESSION_TOKEN` | — | STS session token when using temporary credentials |
 | `AWS_PROFILE` | `default` | Named profile from `~/.aws/credentials` (used when key/secret are absent) |
+| `ALLOWED_BUCKETS` | _(empty: any bucket)_ | Comma-separated bucket names that may be read or browsed |
+| `ALLOWED_HOSTS` | _(empty)_ | Comma-separated extra host names the API answers to, without ports |
 | `AWS_REGION` | `us-east-1` | Region (auto-detected from bucket location if omitted) |
 
-> **Note**: CORS is set to `allow_origins=["*"]` which is fine for local use. If you expose the backend beyond localhost, restrict this in `backend/src/main.py`.
+### Access limits
+
+- **Paths**: only `s3://` paths are accepted, including for `DELTA_TABLE_PATH`. Local paths and other schemes return 400. Set `ALLOWED_BUCKETS` to limit LakeScope to the buckets you name; other buckets return 403.
+- **Hosts**: the API answers only to the host names `localhost` and `127.0.0.1`, plus any in `ALLOWED_HOSTS`. If you serve LakeScope under another name, add it there.
+- **Cross-origin requests**: the API sends no CORS headers, so web pages on other origins cannot read it. Use the UI's own proxy.
+- **Errors**: unexpected failures return a generic message; details are in the backend log.
 
 ## API
 
 | Endpoint | Description |
 |---|---|
 | `GET /api/info?path=s3://…` | Table metadata, version, file count, size |
-| `GET /api/history?path=s3://…&limit=N` | Commit history (newest first) |
+| `GET /api/history?path=s3://…&limit=N` | Commit history (newest first); `N` is 1–1000, default 100 |
 | `GET /api/schema?path=s3://…` | Current schema fields |
 | `GET /api/files?path=s3://…` | Active files + size-bucket distribution |
-| `GET /api/health?path=s3://…` | Vacuum, optimize, checkpoint status |
+| `GET /api/health?path=s3://…` | Vacuum, optimize, checkpoint status (searches the newest 1000 commits) |
 | `GET /api/browse?prefix=s3://…` | List subdirectories and Delta tables under a prefix |
 
 ## Large tables
 
-For tables with very large checkpoint parquet files (tens of millions of active files), `deltalake` may fail to load the table due to an S3 byte-range response decoding issue. LakeScope automatically falls back to reading `_delta_log/*.json` files directly via boto3 — history, schema, and health remain fully functional. File-count and size statistics are unavailable in fallback mode.
+For tables with very large checkpoint parquet files (tens of millions of active files), `deltalake` may fail to load the table due to an S3 byte-range response decoding issue. LakeScope automatically falls back to reading `_delta_log/*.json` files directly via boto3 — history, schema, and health remain fully functional. File-count and size statistics are unavailable in fallback mode, and commit files larger than 64 MiB are skipped.
 
 ## Extending
 

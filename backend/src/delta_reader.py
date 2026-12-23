@@ -8,6 +8,11 @@ import logging
 
 log = logging.getLogger("delta_reader")
 
+# Limits on the work a single request can cause
+MAX_HEALTH_COMMITS = 1000               # newest commits searched for vacuum/optimize/schema changes
+MAX_LOG_OBJECTS = 20_000                # objects listed under _delta_log/
+MAX_LOG_FILE_BYTES = 64 * 1024 * 1024   # size of one JSON commit file read by the fallback
+
 
 def _resolve_storage_options(profile: Optional[str], region: str) -> dict:
     access_key = os.getenv("AWS_ACCESS_KEY_ID")
@@ -19,8 +24,6 @@ def _resolve_storage_options(profile: Optional[str], region: str) -> dict:
             "AWS_ACCESS_KEY_ID": access_key,
             "AWS_SECRET_ACCESS_KEY": secret_key,
             "AWS_REGION": region,
-            # S3 lacks atomic rename; delta-rs requires this flag to write on S3
-            "AWS_S3_ALLOW_UNSAFE_RENAME": "true",
         }
         token = os.getenv("AWS_SESSION_TOKEN")
         if token:
@@ -40,8 +43,6 @@ def _resolve_storage_options(profile: Optional[str], region: str) -> dict:
         "AWS_ACCESS_KEY_ID": frozen.access_key,
         "AWS_SECRET_ACCESS_KEY": frozen.secret_key,
         "AWS_REGION": region,
-        # S3 lacks atomic rename; delta-rs requires this flag to write on S3
-        "AWS_S3_ALLOW_UNSAFE_RENAME": "true",
     }
     if frozen.token:
         opts["AWS_SESSION_TOKEN"] = frozen.token
@@ -135,7 +136,12 @@ class DeltaReader:
     def _read_log_json(self, s3, version: int) -> list[dict]:
         key = f"{self._log_prefix}{version:020d}.json"
         try:
-            body = s3.get_object(Bucket=self.bucket, Key=key)["Body"].read().decode("utf-8")
+            obj = s3.get_object(Bucket=self.bucket, Key=key)
+            if obj["ContentLength"] > MAX_LOG_FILE_BYTES:
+                obj["Body"].close()
+                log.warning("Skipping commit %d: log file is %d bytes", version, obj["ContentLength"])
+                return []
+            body = obj["Body"].read().decode("utf-8")
             return [json.loads(line) for line in body.splitlines() if line.strip()]
         except Exception:
             return []
@@ -160,6 +166,7 @@ class DeltaReader:
             Bucket=self.bucket,
             Prefix=self._log_prefix,
             StartAfter=start_after,
+            PaginationConfig={"MaxItems": MAX_LOG_OBJECTS},
         ):
             for obj in page.get("Contents", []):
                 fname = obj["Key"].split("/")[-1]
@@ -378,8 +385,9 @@ class DeltaReader:
         try:
             actions = self._add_actions(dt)
         except Exception as e:
-            log.error("get_files: add actions failed: %s", e)
-            return {"files": [], "total": 0, "size_buckets": {}, "error": str(e)}
+            log.exception("get_files: add actions failed")
+            return {"files": [], "total": 0, "size_buckets": {},
+                    "error": "Could not read file stats. See the backend log for details."}
 
         paths = actions.get("path", [])
         sizes = actions.get("size_bytes", [])
@@ -417,7 +425,7 @@ class DeltaReader:
         try:
             dt = self._load()
             version = dt.version()
-            history = dt.history()
+            history = dt.history(limit=MAX_HEALTH_COMMITS)
         except Exception as e:
             if not _is_checkpoint_error(e):
                 raise
@@ -443,6 +451,7 @@ class DeltaReader:
             "current_version": version,
             "last_checkpoint_version": last_checkpoint,
             "versions_since_checkpoint": version - last_checkpoint,
+            "commits_searched": MAX_HEALTH_COMMITS,
             "last_vacuum": _fmt_health_entry(last_vacuum),
             "last_optimize": _fmt_health_entry(last_optimize),
             "last_schema_change": _fmt_health_entry(last_schema_change),
@@ -453,8 +462,12 @@ class DeltaReader:
         current_version = self._current_version_from_s3(s3)
         cp_version = self._get_checkpoint_version(s3) or (current_version // 10) * 10
 
-        # Scan all available JSON log files for health-relevant operations
-        versions = self._list_log_versions(s3, from_version=0, max_results=10000)
+        # Search only the newest commits; each one costs an S3 request
+        versions = self._list_log_versions(
+            s3,
+            from_version=max(0, current_version - MAX_HEALTH_COMMITS + 1),
+            max_results=MAX_HEALTH_COMMITS,
+        )
         last_vacuum = None
         last_optimize = None
         last_schema_change = None
@@ -485,6 +498,7 @@ class DeltaReader:
             "current_version": current_version,
             "last_checkpoint_version": last_checkpoint,
             "versions_since_checkpoint": current_version - last_checkpoint,
+            "commits_searched": MAX_HEALTH_COMMITS,
             "last_vacuum": _fmt_health_entry(last_vacuum),
             "last_optimize": _fmt_health_entry(last_optimize),
             "last_schema_change": _fmt_health_entry(last_schema_change),

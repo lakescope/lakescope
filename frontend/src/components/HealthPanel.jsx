@@ -6,7 +6,11 @@ export default function HealthPanel({ health, loading, error }) {
   if (error) return <div style={s.card}><div style={s.cardTitle}>◈ table health</div><div style={{ color: 'var(--red)', fontSize: 12 }}>⚠ {error}</div></div>
   if (!health) return null
 
-  const { last_vacuum, last_optimize, last_checkpoint_version, current_version, versions_since_checkpoint, last_schema_change } = health
+  const { last_vacuum, last_optimize, last_checkpoint_version, current_version, versions_since_checkpoint, last_schema_change, commits_searched } = health
+
+  // The backend searches only the newest commits, so "not found" is not always "never"
+  const partialSearch = commits_searched != null && current_version >= commits_searched
+  const notFound = partialSearch ? `not in last ${commits_searched}` : 'never'
 
   const checkpointOk = versions_since_checkpoint <= 10
   const vacuumOld = !last_vacuum
@@ -25,13 +29,13 @@ export default function HealthPanel({ health, loading, error }) {
         />
         <SmallMetric
           label="last vacuum"
-          value={last_vacuum ? `v${last_vacuum.version}` : 'never'}
+          value={last_vacuum ? `v${last_vacuum.version}` : notFound}
           sub={last_vacuum ? fmtTs(last_vacuum.timestamp) : ''}
           accent={vacuumOld ? 'var(--red)' : 'var(--text)'}
         />
         <SmallMetric
           label="last optimize"
-          value={last_optimize ? `v${last_optimize.version}` : 'never'}
+          value={last_optimize ? `v${last_optimize.version}` : notFound}
           sub={last_optimize ? fmtTs(last_optimize.timestamp) : ''}
         />
       </div>
@@ -55,7 +59,7 @@ export default function HealthPanel({ health, loading, error }) {
 
       <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
         <StatusPill ok={checkpointOk} label={checkpointOk ? 'checkpoints healthy' : 'checkpoint lag'} />
-        <StatusPill ok={!vacuumOld} label={vacuumOld ? 'vacuum never run' : 'vacuum ok'} />
+        <StatusPill ok={!vacuumOld} label={vacuumOld ? (partialSearch ? 'no recent vacuum' : 'vacuum never run') : 'vacuum ok'} />
         {last_optimize && <StatusPill ok label="optimize has run" />}
         {last_schema_change &&
           <StatusPill ok={false} warn label={`schema changed v${last_schema_change.version}`} />}
