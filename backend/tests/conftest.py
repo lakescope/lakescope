@@ -1,21 +1,13 @@
 import os
-from pathlib import Path
 
 import boto3
-import pyarrow as pa
 import pytest
-from deltalake import DeltaTable, write_deltalake
 from moto.server import ThreadedMotoServer
 
-BUCKET = "lake"
-TABLE = f"s3://{BUCKET}/team/orders.delta"
-BROKEN_CHECKPOINT_TABLE = f"s3://{BUCKET}/team/broken.delta"
+from sample_data.tables import BROKEN_KEY, BUCKET, ORDERS_KEY, seed
 
-
-def _upload(s3, local: Path, prefix: str) -> None:
-    for f in local.rglob("*"):
-        if f.is_file():
-            s3.upload_file(str(f), BUCKET, f"{prefix}/{f.relative_to(local)}")
+TABLE = f"s3://{BUCKET}/{ORDERS_KEY}"
+BROKEN_CHECKPOINT_TABLE = f"s3://{BUCKET}/{BROKEN_KEY}"
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -35,25 +27,7 @@ def s3(tmp_path_factory):
         AWS_EC2_METADATA_DISABLED="true",
     )
     client = boto3.client("s3", region_name="us-east-1")
-    client.create_bucket(Bucket=BUCKET)
-
-    table = tmp_path_factory.mktemp("tables") / "orders.delta"
-    for i in range(4):
-        write_deltalake(
-            str(table),
-            pa.table({"id": [i, i + 100], "day": ["mon", "tue"]}),
-            mode="append",
-            partition_by=["day"],
-            name="orders",
-        )
-    DeltaTable(str(table)).optimize.compact()
-    _upload(client, table, "team/orders.delta")
-
-    # Same table, but with a checkpoint delta-rs cannot read
-    DeltaTable(str(table)).create_checkpoint()
-    checkpoint = next((table / "_delta_log").glob("*.checkpoint.parquet"))
-    checkpoint.write_bytes(b"not a parquet file")
-    _upload(client, table, "team/broken.delta")
+    seed(client, tmp_path_factory.mktemp("tables"))
 
     yield client
     server.stop()
