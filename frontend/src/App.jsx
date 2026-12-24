@@ -321,7 +321,7 @@ export default function App() {
               <Metric
                 label="total rows"
                 value={info.data.total_rows != null ? fmt(info.data.total_rows, { rows: true }) : '—'}
-                tooltip="Sum of row counts stored in file-level statistics. May be null if the table was written without row count metadata." />
+                tooltip="Rows in the live files, without rows removed by deletion vectors. Shows — when it is unknown: at least one file has no row count in its statistics, or the file statistics could not be read." />
               <Metric
                 label="partitioned by"
                 value={info.data.partition_columns?.join(', ') || 'none'}

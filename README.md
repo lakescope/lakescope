@@ -173,10 +173,10 @@ Open **http://localhost:5173**
 
 | Endpoint | Description |
 |---|---|
-| `GET /api/info?path=s3://…` | Table metadata, version, file count, size |
+| `GET /api/info?path=s3://…` | Table metadata, version, file count, size. `total_rows` excludes rows deleted through deletion vectors, and is `null` if any live file has no row count in its statistics |
 | `GET /api/history?path=s3://…&limit=N` | Commit history (newest first); `N` is 1–1000, default 100 |
 | `GET /api/schema?path=s3://…` | Current schema fields |
-| `GET /api/files?path=s3://…` | Active files + size-bucket distribution |
+| `GET /api/files?path=s3://…` | Active files + size-bucket distribution; `num_records` counts every row stored in the file, including those a deletion vector marks as deleted |
 | `GET /api/health?path=s3://…` | Vacuum, optimize, checkpoint status (searches the newest 1000 commits) |
 | `GET /api/browse?prefix=s3://…` | List subdirectories and Delta tables under a prefix |
 

@@ -102,6 +102,17 @@ test('the timeline can be filtered by operation', async ({ page }) => {
   await expect(rows(page)).toHaveCount(10)
 })
 
+for (const [name, total, shown] of [['unknown', null, '—'], ['zero', 0, '0']]) {
+  test(`a total row count that is ${name} is shown as ${shown}`, async ({ page }) => {
+    await page.route('**/api/info?**', async route => {
+      const response = await route.fetch()
+      await route.fulfill({ response, json: { ...await response.json(), total_rows: total } })
+    })
+    await loadOrders(page)
+    await expect(page.getByTestId('metric-total-rows').getByText(shown, { exact: true })).toBeVisible()
+  })
+}
+
 test('the timeline has pages', async ({ page }) => {
   await loadOrders(page)
   await expect(timeline(page)).toContainText('1 / 2')
