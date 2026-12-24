@@ -82,8 +82,25 @@ function MetaItem({ label, value }) {
   )
 }
 
-export function SchemaPanel({ schema, loading, error }) {
+function ColumnBadge({ color, children }) {
+  return (
+    <span data-testid="column-badge" style={{
+      fontSize: 10, padding: '1px 6px', borderRadius: 4, whiteSpace: 'nowrap',
+      background: `var(--${color}-dim)`, color: `var(--${color})`,
+    }}>
+      {children}
+    </span>
+  )
+}
+
+/** A type as text that prefers to wrap between nested fields. */
+function ColumnType({ type }) {
+  return type.split(/(?<=[<,])/).map((part, i) => <React.Fragment key={i}>{i > 0 && <wbr />}{part}</React.Fragment>)
+}
+
+export function SchemaPanel({ schema, partitionColumns, loading, error }) {
   const generatedCount = schema?.filter(f => f.generated_expression).length ?? 0
+  const partitions = new Set(partitionColumns)
   return (
     <div data-testid="schema" style={s.card}>
       <div style={{ ...s.cardTitle, justifyContent: 'space-between' }}>
@@ -97,28 +114,27 @@ export function SchemaPanel({ schema, loading, error }) {
       {loading && <Spinner />}
       {error && <div style={{ color: 'var(--red)', fontSize: 12 }}>⚠ {error}</div>}
       {schema && schema.map(f => (
-        <div key={f.name} style={{ padding: '6px 0', borderBottom: '0.5px solid var(--border)' }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12 }}>
-            <span style={{ fontFamily: 'var(--font-mono)', color: 'var(--text)', minWidth: 140 }}>{f.name}</span>
-            <span style={{ fontFamily: 'var(--font-mono)', color: 'var(--muted2)', flex: 1, fontSize: 11 }}>{f.type}</span>
-            {f.generated_expression && (
-              <span style={{ fontSize: 10, padding: '1px 6px', background: 'var(--purple-dim)', color: 'var(--purple)', borderRadius: 4, whiteSpace: 'nowrap' }}>
-                GENERATED
-              </span>
-            )}
-            {!f.nullable && (
-              <span style={{ fontSize: 10, padding: '1px 6px', background: 'var(--amber-dim)', color: 'var(--amber)', borderRadius: 4, whiteSpace: 'nowrap' }}>
-                NOT NULL
-              </span>
-            )}
+        <div key={f.name} data-testid="schema-column" style={{
+          padding: '6px 0', borderBottom: '0.5px solid var(--border)', overflowWrap: 'anywhere',
+        }}>
+          {/* A type that does not fit next to the name and badges moves to its own line */}
+          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '3px 8px', fontSize: 12 }}>
+            <span style={{ fontFamily: 'var(--font-mono)', color: 'var(--text)', flexGrow: 1 }}>{f.name}</span>
+            {partitions.has(f.name) && <ColumnBadge color="teal">PARTITION</ColumnBadge>}
+            {f.generated_expression && <ColumnBadge color="purple">GENERATED</ColumnBadge>}
+            {!f.nullable && <ColumnBadge color="amber">NOT NULL</ColumnBadge>}
+            <span data-testid="column-type" style={{ fontFamily: 'var(--font-mono)', color: 'var(--muted2)', fontSize: 11 }}>
+              <ColumnType type={f.type} />
+            </span>
           </div>
           {f.generated_expression && (
-            <div style={{
-              fontFamily: 'var(--font-mono)', fontSize: 10,
-              color: 'var(--purple)', opacity: 0.85,
-              marginTop: 3, paddingLeft: 148,
-            }}>
+            <div style={{ fontFamily: 'var(--font-mono)', fontSize: 10, color: 'var(--purple)', opacity: 0.85, marginTop: 3 }}>
               AS ({f.generated_expression})
+            </div>
+          )}
+          {f.metadata?.comment && (
+            <div data-testid="column-comment" style={{ fontSize: 11, color: 'var(--muted)', marginTop: 3 }}>
+              {String(f.metadata.comment)}
             </div>
           )}
         </div>

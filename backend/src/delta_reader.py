@@ -22,6 +22,8 @@ MAX_POINTER_BYTES = 1024 * 1024         # size of _last_checkpoint, normally wel
 # delta-rs uses 100 and Spark 10, so the higher value avoids false warnings.
 DEFAULT_CHECKPOINT_INTERVAL = 100
 
+DECIMAL_TYPE = re.compile(r"decimal\(\s*\d+\s*,\s*-?\d+\s*\)")
+
 # Checkpoint files in _delta_log/: <version>.checkpoint.parquet, one part of a multi-part
 # checkpoint (<version>.checkpoint.<part>.<parts>.parquet), or V2 (<version>.checkpoint.<uuid>.json|parquet)
 CHECKPOINT_FILE = re.compile(
@@ -109,18 +111,59 @@ def _auto_region(bucket: str, profile: Optional[str]) -> str:
 
 
 def _is_checkpoint_error(e: Exception) -> bool:
+    """Whether delta-rs could not load the table, but its JSON log may still be readable."""
     msg = str(e).lower()
-    return "parquet" in msg or "get_byte_ranges" in msg or "decoding response body" in msg
+    return (
+        "parquet" in msg or "get_byte_ranges" in msg or "decoding response body" in msg
+        # delta-rs refuses the whole table if one column has a type it does not know
+        or _is_unknown_type_error(e)
+    )
 
 
-def _schema_field(name: str, type_str: str, nullable: bool, metadata: dict) -> dict:
-    return {
-        "name": name,
-        "type": type_str,
-        "nullable": nullable,
-        "metadata": metadata,
-        "generated_expression": metadata.get("delta.generationExpression"),
-    }
+def _is_unknown_type_error(e: Exception) -> bool:
+    return "unsupported delta table type" in str(e).lower()
+
+
+def _format_type(t) -> str:
+    """Format a type from the Delta schema JSON as compact text, such as array<struct<id:long>>.
+
+    A type this version does not know is returned as it is in the schema.
+    """
+    if isinstance(t, str):
+        # delta-rs drops the optional spaces in decimal(10, 2), but the log keeps them
+        return "".join(t.split()) if DECIMAL_TYPE.fullmatch(t) else t
+    match t:
+        case {"type": "struct", "fields": [*fields]} if all(isinstance(f, dict) for f in fields):
+            return f"struct<{','.join(_format_nested_field(f) for f in fields)}>"
+        case {"type": "array", "elementType": element}:
+            return f"array<{_format_type(element)}>"
+        case {"type": "map", "keyType": key, "valueType": value}:
+            return f"map<{_format_type(key)},{_format_type(value)}>"
+    return json.dumps(t, ensure_ascii=False)
+
+
+def _format_nested_field(field: dict) -> str:
+    name = str(field.get("name", ""))
+    if not re.fullmatch(r"\w+", name):
+        # Otherwise a name such as "a:b,c" would look like several fields
+        name = "`" + name.replace("`", "``") + "`"
+    not_null = "" if field.get("nullable", True) else " not null"
+    return f"{name}:{_format_type(field.get('type', ''))}{not_null}"
+
+
+def _schema_fields(schema: dict) -> list[dict]:
+    """The columns for the schema API, from the schema JSON that delta-rs and the log share."""
+    result = []
+    for f in schema.get("fields", []):
+        metadata = f.get("metadata") or {}
+        result.append({
+            "name": f.get("name", ""),
+            "type": _format_type(f.get("type", "")),
+            "nullable": f.get("nullable", True),
+            "metadata": metadata,
+            "generated_expression": metadata.get("delta.generationExpression"),
+        })
+    return result
 
 
 def _safe_int(d: dict, key: str) -> Optional[int]:
@@ -528,8 +571,7 @@ class DeltaReader:
         log.info("get_schema: loading")
         try:
             dt = self._load()
-            return [_schema_field(f.name, str(f.type), f.nullable, f.metadata or {})
-                    for f in dt.schema().fields]
+            return _schema_fields(json.loads(dt.schema().to_json()))
         except Exception as e:
             if not _is_checkpoint_error(e):
                 raise
@@ -543,21 +585,19 @@ class DeltaReader:
             schema_json = json.loads(schema_str)
         except Exception:
             return []
-        return [
-            _schema_field(
-                f.get("name", ""),
-                str(f.get("type", "")),
-                f.get("nullable", True),
-                f.get("metadata") or {},
-            )
-            for f in schema_json.get("fields", [])
-        ]
+        return _schema_fields(schema_json)
 
     def get_files(self) -> dict:
         log.info("get_files: reading add actions")
         try:
             dt = self._load()
         except Exception as e:
+            if _is_unknown_type_error(e):
+                log.warning("get_files: file stats unavailable: %s", e)
+                return {
+                    "files": [], "total": None, "size_buckets": {},
+                    "error": "A column has a type LakeScope does not know — file stats unavailable for this table",
+                }
             if _is_checkpoint_error(e):
                 log.warning("get_files: checkpoint too large to read — file stats unavailable: %s", e)
                 return {
