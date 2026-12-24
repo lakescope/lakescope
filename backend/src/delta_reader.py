@@ -153,6 +153,24 @@ def _iso_utc(epoch_ms: Optional[int]) -> Optional[str]:
     return datetime.fromtimestamp(epoch_ms / 1000, tz=timezone.utc).replace(tzinfo=None).isoformat()
 
 
+def _total_rows(actions: dict) -> Optional[int]:
+    """Rows in the live files, or None if that cannot be determined.
+
+    numRecords counts every row in a data file, including those a deletion vector marks as deleted.
+    """
+    num_files = len(actions.get("path", []))
+    records = actions.get("num_records") or [None] * num_files
+    # The column is absent when the table does not use deletion vectors, and null for files without one
+    deleted = actions.get("deletion_vector.cardinality") or [None] * num_files
+    if any(r is None for r in records):
+        return None
+    live = [r - (d or 0) for r, d in zip(records, deleted, strict=True)]
+    if any(n < 0 for n in live):
+        log.warning("Total rows unknown: a deletion vector covers more rows than its file has")
+        return None
+    return sum(live)
+
+
 class DeltaReader:
     def __init__(self, path: str, profile: Optional[str], region: Optional[str]):
         self.path = path.rstrip("/")
@@ -302,9 +320,7 @@ class DeltaReader:
                 sizes = [s for s in actions.get("size_bytes", []) if s]
                 total_bytes = sum(sizes) or None
                 avg_bytes = round(total_bytes / len(sizes)) if sizes and total_bytes else None
-                rec = actions.get("num_records", [])
-                if rec:
-                    total_rows = sum(r for r in rec if r) or None
+                total_rows = _total_rows(actions)
             except Exception as e:
                 log.warning("Could not read add actions: %s", e)
             return {
