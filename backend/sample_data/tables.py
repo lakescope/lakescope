@@ -11,6 +11,7 @@ BUCKET = "lake"
 ORDERS_KEY = "team/orders.delta"
 BROKEN_KEY = "team/broken.delta"
 CUSTOMERS_KEY = "raw/customers"  # no .delta suffix, which is only a convention
+NO_VACUUM_BROKEN_KEY = "test/no-vacuum-broken.delta"
 
 
 def _append_orders(table: Path, i: int) -> None:
@@ -71,3 +72,7 @@ def seed(s3, workdir: Path) -> None:
     upload(s3, table, BUCKET, BROKEN_KEY)
     build_customers(workdir / "customers")
     upload(s3, workdir / "customers", BUCKET, CUSTOMERS_KEY)
+    # The same table with an unreadable checkpoint: the JSON log is read, and it has no VACUUM
+    DeltaTable(str(workdir / "customers")).create_checkpoint()
+    break_checkpoint(workdir / "customers")
+    upload(s3, workdir / "customers", BUCKET, NO_VACUUM_BROKEN_KEY)
