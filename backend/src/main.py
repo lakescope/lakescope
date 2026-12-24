@@ -63,7 +63,7 @@ def _respond(action: str, fn: Callable[[], T]) -> T:
     raise HTTPException(status_code=500, detail=f"{action} failed. See the backend log for details.")
 
 
-app = FastAPI(title="LakeScope API", version="0.1.0")
+app = FastAPI(title="LakeScope API", version="0.1.1")
 
 # No CORS middleware: the UI reaches the API through a same-origin proxy
 app.add_middleware(TrustedHostMiddleware, allowed_hosts=ALLOWED_HOSTS, www_redirect=False)
