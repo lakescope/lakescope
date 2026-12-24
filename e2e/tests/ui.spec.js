@@ -1,4 +1,4 @@
-import { test, expect, ORDERS, BROKEN, CUSTOMERS, MISSING, LATEST } from './fixtures.js'
+import { test, expect, ORDERS, BROKEN, CUSTOMERS, TYPES, MISSING, LATEST } from './fixtures.js'
 
 const timeline = page => page.getByTestId('commit-timeline')
 const rows = page => timeline(page).getByTestId('commit-row')
@@ -62,6 +62,41 @@ test('entering a path shows the table', async ({ page }) => {
   await expect(page.getByTestId('schema')).toContainText('long')
   await expect(page.getByTestId('schema')).toContainText('day')
   await expect(page.getByTestId('error')).toHaveCount(0)
+})
+
+test('the schema panel shows types, badges and comments without cutting them off', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 720 })
+  await load(page, TYPES)
+  const schema = page.getByTestId('schema')
+  const column = name => schema.getByTestId('schema-column').filter({ has: page.getByText(name, { exact: true }) })
+
+  await expect(column('amount').getByTestId('column-type')).toHaveText('decimal(18,2)')
+  await expect(column('tags').getByTestId('column-type')).toHaveText('array<string>')
+  await expect(column('counters').getByTestId('column-type')).toHaveText('map<string,long>')
+  await expect(column('id').getByTestId('column-comment')).toHaveText('Order number, unique per shop')
+  await expect(column('day').getByTestId('column-badge')).toHaveText(['PARTITION', 'NOT NULL'])
+
+  const address = column('shipping_address')
+  await expect(address.getByTestId('column-type')).toHaveText(
+    'struct<city:string,zip:string not null,`geo point`:struct<latitude:double,longitude:double>>')
+  await expect(address.getByTestId('column-badge')).toHaveText(['GENERATED', 'NOT NULL'])
+  // Comments come from the table, so HTML in them stays text
+  await expect(address.getByTestId('column-comment')).toContainText('<b>Not</b>')
+
+  const outside = await schema.evaluate(panel => {
+    const { left, right } = panel.getBoundingClientRect()
+    // Text can stick out of an element that itself fits, so measure the text
+    const texts = document.createTreeWalker(panel, NodeFilter.SHOW_TEXT)
+    const found = left < 0 || right > window.innerWidth ? ['the panel itself'] : []
+    while (texts.nextNode()) {
+      const range = document.createRange()
+      range.selectNodeContents(texts.currentNode)
+      const box = range.getBoundingClientRect()
+      if (box.left < left || box.right > right) found.push(texts.currentNode.data)
+    }
+    return found
+  })
+  expect(outside).toEqual([])
 })
 
 test('a table can be loaded from the S3 browser', async ({ page }) => {

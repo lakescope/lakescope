@@ -18,7 +18,7 @@ A Delta table's transaction log records everything that happened to it, but as r
 | Is maintenance actually running? | The health panel shows the last OPTIMIZE and checkpoint, and the last VACUUM [if the writer logged it](#vacuum-in-the-health-panel) |
 | Rows are missing. What happened? | Filter the timeline to deletes to see when it ran, which job or user ran it, and its predicate |
 | Is the data fresh? | The freshness card shows the time since the last data change |
-| What does the table look like now? | The schema panel lists columns, types and generated-column expressions |
+| What does the table look like now? | The schema panel lists columns with their types, comments and generated-column expressions, and marks partition and NOT NULL columns |
 
 To show a colleague what you found, send them the URL: it opens the same table and commit.
 
@@ -74,7 +74,7 @@ Use AWS credentials limited to read access on the buckets you want to inspect.
 
 ## Run locally without AWS
 
-Starts LakeScope with a local S3 emulator ([moto](https://docs.getmoto.org/)) and four sample tables.
+Starts LakeScope with a local S3 emulator ([moto](https://docs.getmoto.org/)) and five sample tables.
 
 You need Docker with Compose v2 **and a running Docker daemon** (for example Docker Desktop or Colima); the command-line client alone is not enough. You do not need an AWS account, Node.js or uv.
 
@@ -92,6 +92,7 @@ Open **http://localhost:3000** and paste one of the sample paths:
 | `s3://lake/team/broken.delta` | The same table with an unreadable checkpoint, so LakeScope reads the JSON log and has no file statistics |
 | `s3://lake/raw/customers` | A small table whose folder name does not end in `.delta`. It has no VACUUM in its log |
 | `s3://lake/test/no-vacuum-broken.delta` | The customers table with an unreadable checkpoint |
+| `s3://lake/test/types.delta` | An empty table with nested, decimal, generated and commented columns, for the schema panel |
 
 This setup always uses fixed dummy credentials, never the AWS settings in your shell. Compose may warn that `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` are not set; you can ignore that here.
 
@@ -179,10 +180,26 @@ Open **http://localhost:5173**
 |---|---|
 | `GET /api/info?path=s3://…` | Table metadata, version, file count, size. `total_rows` excludes rows deleted through deletion vectors, and is `null` if any live file has no row count in its statistics |
 | `GET /api/history?path=s3://…&limit=N` | Commit history (newest first); `N` is 1–1000, default 100 |
-| `GET /api/schema?path=s3://…` | Current schema fields |
+| `GET /api/schema?path=s3://…` | Current schema fields; see [Column types](#column-types) |
 | `GET /api/files?path=s3://…` | Active files + size-bucket distribution; `num_records` counts every row stored in the file, including those a deletion vector marks as deleted |
 | `GET /api/health?path=s3://…` | Vacuum, optimize, checkpoint status (searches the newest 1000 commits). `last_vacuum` is `null` if [no VACUUM is in the log](#vacuum-in-the-health-panel) |
 | `GET /api/browse?prefix=s3://…` | List folders (`dirs`) and Delta tables (`tables`) under a prefix; see [Browsing](#browsing) |
+
+### Column types
+
+`/api/schema` returns each column's `type` as compact text, using Delta's own type names (`long`, not Spark SQL's `bigint`):
+
+```json
+{
+  "name": "address",
+  "type": "struct<city:string,zip:string not null>",
+  "nullable": true,
+  "metadata": {"comment": "Where the order goes"},
+  "generated_expression": null
+}
+```
+
+Other examples are `decimal(18,2)`, `array<string>` and `map<string,long>`. Nested field names with special characters are quoted with backticks. A type LakeScope does not know is returned as it is in the table's schema.
 
 ### Browsing
 

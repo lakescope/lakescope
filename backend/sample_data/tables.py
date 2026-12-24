@@ -5,13 +5,15 @@ Development only: this package needs the dev dependencies and is not part of the
 from pathlib import Path
 
 import pyarrow as pa
-from deltalake import DeltaTable, write_deltalake
+from deltalake import DeltaTable, Field, Schema, write_deltalake
+from deltalake.schema import ArrayType, MapType, PrimitiveType, StructType
 
 BUCKET = "lake"
 ORDERS_KEY = "team/orders.delta"
 BROKEN_KEY = "team/broken.delta"
 CUSTOMERS_KEY = "raw/customers"  # no .delta suffix, which is only a convention
 NO_VACUUM_BROKEN_KEY = "test/no-vacuum-broken.delta"
+TYPES_KEY = "test/types.delta"
 
 
 def _append_orders(table: Path, i: int) -> None:
@@ -41,6 +43,34 @@ def build_orders(table: Path) -> None:
 def build_customers(table: Path) -> None:
     """Write the customers table to a local folder: one commit with 3 rows."""
     write_deltalake(str(table), pa.table({"id": [1, 2, 3], "name": ["Ada", "Grace", "Edsger"]}), name="customers")
+
+
+def build_types(table: Path) -> None:
+    """Write an empty table to a local folder, with nested, decimal, required, generated and commented columns."""
+    string, long = PrimitiveType("string"), PrimitiveType("long")
+    address = StructType([
+        Field("city", string),
+        Field("zip", string, nullable=False),
+        Field("geo point", StructType([Field("latitude", PrimitiveType("double")),
+                                       Field("longitude", PrimitiveType("double"))])),
+    ])
+    DeltaTable.create(
+        str(table),
+        Schema([
+            Field("id", long, nullable=False, metadata={"comment": "Order number, unique per shop"}),
+            Field("amount", PrimitiveType("decimal(18,2)")),
+            Field("tags", ArrayType(string)),
+            Field("counters", MapType(string, long)),
+            Field("shipping_address", address, nullable=False, metadata={
+                "comment": "Where the order goes. <b>Not</b> the billing address",
+                "delta.generationExpression": "named_struct('city', city, 'zip', zip, 'geo point', location)",
+            }),
+            Field("a_column_name_that_is_much_longer_than_the_panel_is_wide", string, nullable=False),
+            Field("day", PrimitiveType("date"), nullable=False),
+        ]),
+        partition_by=["day"],
+        name="types",
+    )
 
 
 def break_checkpoint(table: Path) -> None:
@@ -76,3 +106,5 @@ def seed(s3, workdir: Path) -> None:
     DeltaTable(str(workdir / "customers")).create_checkpoint()
     break_checkpoint(workdir / "customers")
     upload(s3, workdir / "customers", BUCKET, NO_VACUUM_BROKEN_KEY)
+    build_types(workdir / "types.delta")
+    upload(s3, workdir / "types.delta", BUCKET, TYPES_KEY)

@@ -373,6 +373,7 @@ export default function App() {
                   <CommitDetail commits={history.data} selectedV={selectedV} />
                   <SchemaPanel
                     schema={schema.data}
+                    partitionColumns={info.data.partition_columns}
                     loading={schema.loading}
                     error={schema.error}
                   />
