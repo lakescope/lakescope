@@ -1,9 +1,14 @@
-import React, { useState } from 'react'
+import React, { useState, useEffect } from 'react'
+
+const isS3 = (path) => path.startsWith('s3://')
 
 export default function S3Sidebar({ currentPath, onSelect, onClose }) {
+  const openedLocal = !!currentPath && !isS3(currentPath)
   const [inputVal, setInputVal] = useState(() =>
-    currentPath ? currentPath.replace(/[^/]+\/?$/, '') : 's3://'
+    openedLocal ? '' : currentPath ? currentPath.replace(/[^/]+\/?$/, '') : 's3://'
   )
+  // The folder LakeScope was started with, which is the top of what it may read locally
+  const [localRoot, setLocalRoot] = useState(null)
   const [prefix, setPrefix] = useState('')
   const [data, setData] = useState(null)
   const [loading, setLoading] = useState(false)
@@ -19,12 +24,18 @@ export default function S3Sidebar({ currentPath, onSelect, onClose }) {
       setData(d)
       setPrefix(d.prefix)
       setInputVal(d.prefix)
+      if (!p) setLocalRoot(d.prefix)
     } catch (e) {
       setError(e.message)
     } finally {
       setLoading(false)
     }
   }
+
+  // For a local table, start at the opened folder: an empty prefix stands for it
+  useEffect(() => {
+    if (openedLocal) browse('')
+  }, []) // eslint-disable-line react-hooks/exhaustive-deps
 
   const handleSubmit = (e) => {
     e.preventDefault()
@@ -37,7 +48,19 @@ export default function S3Sidebar({ currentPath, onSelect, onClose }) {
     if (parent && parent !== 's3://') browse(parent)
   }
 
+  const atTop = prefix === localRoot || /^s3:\/\/[^/]+\/$/.test(prefix)
+
   const crumbs = () => {
+    if (!isS3(prefix)) {
+      if (!localRoot || !prefix.startsWith(localRoot)) return [{ label: prefix, path: '' }]
+      const result = [{ label: localRoot.split('/').filter(Boolean).pop() || '/', path: localRoot }]
+      let acc = localRoot
+      for (const part of prefix.slice(localRoot.length).split('/').filter(Boolean)) {
+        acc += part + '/'
+        result.push({ label: part, path: acc })
+      }
+      return result
+    }
     const p = prefix.replace(/^s3:\/\//, '')
     const parts = p.split('/').filter(Boolean)
     const result = [{ label: 's3://', path: '' }]
@@ -158,7 +181,7 @@ export default function S3Sidebar({ currentPath, onSelect, onClose }) {
 
         {!loading && data && (
           <>
-            {prefix.replace(/^s3:\/\/[^/]+\/$/, '') !== '' && (
+            {!atTop && (
               <SidebarRow icon="↑" label=".." onClick={goUp} />
             )}
             {data.is_table && (

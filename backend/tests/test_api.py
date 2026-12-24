@@ -3,8 +3,8 @@ from datetime import datetime
 
 import boto3
 from conftest import BROKEN_CHECKPOINT_TABLE, TABLE
-from sample_data.tables import ORDERS_KEY, build_orders, upload
-from src import main
+from lakescope.sample_data.tables import ORDERS_KEY, build_orders, upload
+from lakescope import main
 
 
 def _get(client, endpoint, **params):

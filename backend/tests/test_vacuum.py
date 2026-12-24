@@ -1,6 +1,6 @@
 import pytest
 
-from sample_data.tables import BUCKET, CUSTOMERS_KEY, NO_VACUUM_BROKEN_KEY
+from lakescope.sample_data.tables import BUCKET, CUSTOMERS_KEY, NO_VACUUM_BROKEN_KEY
 
 
 @pytest.mark.parametrize("key", [CUSTOMERS_KEY, NO_VACUUM_BROKEN_KEY])

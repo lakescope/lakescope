@@ -1,6 +1,6 @@
 import pytest
 
-from src.s3_paths import (
+from lakescope.s3_paths import (
     BucketNotAllowed,
     InvalidPath,
     parse_allowed_buckets,

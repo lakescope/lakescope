@@ -7,3 +7,5 @@ tests/
 .env.*
 .dockerignore
 Dockerfile
+dist/
+lakescope/static/

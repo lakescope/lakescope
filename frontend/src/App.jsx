@@ -51,7 +51,7 @@ function versionFromUrl() {
 
 const SHORTCUTS = [
   ['⌘K', 'Focus path input'],
-  ['⌘B', 'Toggle S3 browser'],
+  ['⌘B', 'Toggle table browser'],
   ['r', 'Refresh table'],
   ['j / ↓', 'Next commit'],
   ['k / ↑', 'Previous commit'],

@@ -8,6 +8,23 @@ Delta Lake transaction log visualizer — reads directly from `_delta_log/` via 
 
 *40-second tour with fictional sample data. Click it for the [full-quality video](docs/demo.mp4).*
 
+## Quick start
+
+With [uv](https://docs.astral.sh/uv/getting-started/installation/) installed, one command starts LakeScope on your computer and opens the table in your browser. You do not need Docker, Node.js or a clone of this repository.
+
+```bash
+uvx lakescope demo                    # sample tables, no AWS account
+uvx lakescope ./my_table              # a table on disk
+uvx lakescope s3://bucket/my_table    # a table on S3
+```
+
+- **Local tables**: give the folder that contains `_delta_log`. LakeScope reads only inside that folder; paths and symlinks that lead out of it are refused.
+- **S3 tables**: credentials come from the usual places, such as environment variables, `AWS_PROFILE` or `~/.aws`. They need **s3:GetObject** and **s3:ListBucket** on the bucket.
+- **Network**: LakeScope listens on `127.0.0.1` only, so other computers cannot reach it.
+- **Port**: 8400, or a free one if that is taken. Choose one with `--port`. Use `--no-browser` to only print the address.
+
+To run it as a container instead, see [Docker](#docker).
+
 ## Why LakeScope
 
 A Delta table's transaction log records everything that happened to it, but as raw JSON and Parquet files. LakeScope turns it into one page that answers questions such as:
@@ -27,6 +44,7 @@ To show a colleague what you found, send them the URL: it opens the same table a
 - Commit history timeline with operation filtering
 - Schema viewer, file-size distribution, and commit frequency heatmap
 - Optimize, checkpoint, and logged vacuum health panel
+- Tables on S3 or on your own disk
 - S3 bucket browser that finds Delta tables, whatever their folder is called
 - URL-as-state — share a link to a specific table + commit
 - Keyboard shortcuts (`j/k` to scrub commits, `⌘K` to focus path, `?` for cheatsheet)
@@ -38,17 +56,16 @@ To show a colleague what you found, send them the URL: it opens the same table a
 |---|---|
 | Backend | Python 3.12+ · FastAPI · deltalake (delta-rs) · boto3 |
 | Frontend | React 18 · Vite · Chart.js |
-| Serving | nginx (frontend) + uvicorn (backend) |
-| Runtime | Docker Compose |
+| Serving | One uvicorn process (`uvx lakescope`), or nginx + uvicorn (Docker Compose) |
 
-## Prerequisites
+## Docker
+
+You need:
 
 - Docker + Docker Compose v2
 - AWS credentials with **s3:GetObject** and **s3:ListBucket** on the target bucket
 
-To try LakeScope without an AWS account, see [Run locally without AWS](#run-locally-without-aws).
-
-## Quick start (Docker)
+The Docker setup reads S3 only, not local tables. To try it without an AWS account, see [Run Docker without AWS](#run-docker-without-aws).
 
 ```bash
 # Using env-var credentials
@@ -72,7 +89,7 @@ LakeScope has **no authentication**: anyone who can reach it can read whatever i
 
 Use AWS credentials limited to read access on the buckets you want to inspect.
 
-## Run locally without AWS
+## Run Docker without AWS
 
 Starts LakeScope with a local S3 emulator ([moto](https://docs.getmoto.org/)) and five sample tables.
 
@@ -129,14 +146,14 @@ The emulator accepts any credentials and region, so it cannot show whether yours
 
 ## Local development (no Docker)
 
-You need [uv](https://docs.astral.sh/uv/), which can install Python 3.12 for you, and Node.js 20 with npm.
+You need [uv](https://docs.astral.sh/uv/), which can install Python for you, and Node.js 20 with npm.
 
 **Backend** (versions come from `backend/uv.lock`)
 
 ```bash
 cd backend
 uv sync
-uv run uvicorn src.main:app --reload --port 8000
+uv run uvicorn lakescope.main:app --reload --port 8000
 ```
 
 Run the backend tests with `uv run pytest` (they use a local S3 emulator, no AWS account needed). After changing dependencies in `pyproject.toml`, run `uv lock` and commit the updated `uv.lock`; the Docker build fails if the two disagree.
@@ -151,6 +168,13 @@ VITE_API_TARGET=http://localhost:8000 npm run dev
 ```
 
 Open **http://localhost:5173**
+
+**The `lakescope` command**, with the UI inside:
+
+```bash
+scripts/build-package.sh    # builds the UI and backend/dist/lakescope-<version>-py3-none-any.whl
+uvx --from backend/dist/lakescope-*.whl lakescope demo
+```
 
 ## Environment variables
 
@@ -168,13 +192,15 @@ Open **http://localhost:5173**
 
 ### Access limits
 
-- **Paths**: only `s3://` paths are accepted, including for `DELTA_TABLE_PATH`. Local paths and other schemes return 400. Set `ALLOWED_BUCKETS` to limit LakeScope to the buckets you name; other buckets return 403.
+- **Paths**: only `s3://` paths are accepted, including for `DELTA_TABLE_PATH`. Local paths and other schemes return 400. The one exception is a local folder named on the [command line](#quick-start): absolute paths inside it are accepted, and other local paths return 403. No environment variable turns this on. Set `ALLOWED_BUCKETS` to limit LakeScope to the buckets you name; other buckets return 403.
 - **Hosts**: the API answers only to the host names `localhost` and `127.0.0.1`, plus any in `ALLOWED_HOSTS`. If you serve LakeScope under another name, add it there.
 - **Cross-origin requests**: the API sends no CORS headers, so web pages on other origins cannot read it. Use the UI's own proxy.
 - **Errors**: unexpected failures return a generic message; details are in the backend log.
 - **Timeouts**: if S3 cannot be reached or does not answer, requests normally return 504 within about 20 seconds.
 
 ## API
+
+The examples use S3. If LakeScope was started on a local folder, `path` and `prefix` can also be an absolute path inside it, and an empty `prefix` stands for the folder itself.
 
 | Endpoint | Description |
 |---|---|
@@ -237,7 +263,7 @@ Before turning the setting on, make sure that all writers to the table can safel
 
 ## Extending
 
-The reader lives in `backend/src/delta_reader.py`. Swap `DeltaTable` for a different table format (e.g. `pyiceberg.table.Table`) and expose the same API surface to add Iceberg support.
+The reader lives in `backend/lakescope/delta_reader.py`. Swap `DeltaTable` for a different table format (e.g. `pyiceberg.table.Table`) and expose the same API surface to add Iceberg support.
 
 ## Contributing
 
@@ -245,7 +271,17 @@ The reader lives in `backend/src/delta_reader.py`. Swap `DeltaTable` for a diffe
 2. Run backend + frontend locally (see above), and the backend and end-to-end tests
 3. Open a pull request — describe what and why
 
-GitHub runs the backend and end-to-end tests on every pull request. If an end-to-end test fails, download its screenshots and traces from the `e2e-artifacts` artifact on the run's summary page.
+GitHub runs the backend and end-to-end tests on every pull request. It also builds the package, installs it on Linux, macOS and Windows, and checks that the UI and API respond. If an end-to-end test fails, download its screenshots and traces from the `e2e-artifacts` artifact on the run's summary page.
+
+## Releasing
+
+1. Set the new version in `backend/pyproject.toml`, `backend/lakescope/__init__.py` and `frontend/package.json`, run `uv lock` in `backend/`, and merge that.
+2. Publish a GitHub release whose tag is exactly that version, such as `0.2.0`.
+
+The [Release workflow](.github/workflows/release.yml) then builds and tests the package and publishes it to PyPI. PyPI trusts that workflow directly, so no token is stored. This needs a one-time setup by an owner:
+
+1. On [PyPI](https://pypi.org/manage/account/publishing/), add a pending publisher for GitHub: project `lakescope`, owner `lakescope`, repository `lakescope`, workflow `release.yml`, environment `pypi`.
+2. In the repository settings on GitHub, create the environment `pypi` and add yourself as a required reviewer, so that every upload waits for approval.
 
 ## License
 

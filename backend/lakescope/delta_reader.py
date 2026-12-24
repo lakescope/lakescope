@@ -10,6 +10,8 @@ from deltalake import DeltaTable
 from typing import Optional
 import logging
 
+from lakescope.local_paths import LocalLogClient, is_local
+
 log = logging.getLogger("delta_reader")
 
 # Limits on the work a single request can cause
@@ -60,6 +62,10 @@ class CommitTooLarge(Exception):
         )
 
 
+class NoCredentials(Exception):
+    """The AWS credential chain found nothing. The message is safe to return to clients."""
+
+
 def _resolve_storage_options(profile: Optional[str], region: str) -> dict:
     access_key = os.getenv("AWS_ACCESS_KEY_ID")
     secret_key = os.getenv("AWS_SECRET_ACCESS_KEY")
@@ -83,7 +89,10 @@ def _resolve_storage_options(profile: Optional[str], region: str) -> dict:
     session = boto3.Session(**kwargs)
     creds = session.get_credentials()
     if creds is None:
-        raise RuntimeError("No AWS credentials found")
+        raise NoCredentials(
+            "No AWS credentials found. Set AWS_PROFILE, or AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY, "
+            "and start LakeScope again"
+        )
     frozen = creds.get_frozen_credentials()
     opts = {
         "AWS_ACCESS_KEY_ID": frozen.access_key,
@@ -236,9 +245,16 @@ def _total_rows(actions: dict) -> Optional[int]:
 
 
 class DeltaReader:
+    """Reads one table: an s3:// URI, or an absolute local path that the caller has checked."""
+
     def __init__(self, path: str, profile: Optional[str], region: Optional[str]):
         self.path = path.rstrip("/")
         self.profile = profile or None
+        self.is_local = is_local(path)
+        if self.is_local:
+            self.bucket = ""
+            self._log_prefix = f"{self.path}/_delta_log/"
+            return
         self.bucket = path.replace("s3://", "").split("/")[0]
         self.region = region or _auto_region(self.bucket, self.profile)
         log.info("Using region: %s", self.region)
@@ -253,6 +269,8 @@ class DeltaReader:
     # -------------------------------------------------------------------------
 
     def _load(self) -> DeltaTable:
+        if self.is_local:
+            return DeltaTable(self.path)
         opts = _resolve_storage_options(self.profile, self.region)
         try:
             DeltaTable.is_deltatable(self.path, storage_options=opts | DELTA_PROBE_OPTIONS)
@@ -274,6 +292,8 @@ class DeltaReader:
     # -------------------------------------------------------------------------
 
     def _s3(self):
+        if self.is_local:
+            return LocalLogClient()
         opts = _resolve_storage_options(self.profile, self.region)
         return boto3.client(
             "s3",

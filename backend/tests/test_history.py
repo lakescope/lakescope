@@ -6,7 +6,7 @@ import pytest
 from conftest import BROKEN_CHECKPOINT_TABLE, BUCKET, TABLE
 from deltalake import DeltaTable, write_deltalake
 
-from src.delta_reader import DeltaReader, _commit_metrics
+from lakescope.delta_reader import DeltaReader, _commit_metrics
 
 OPERATIONS_KEY = "history/operations.delta"
 

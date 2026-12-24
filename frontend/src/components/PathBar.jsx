@@ -56,7 +56,7 @@ export default function PathBar({ info, currentPath, onPathChange, onRefresh, on
           type="button"
           onClick={onToggleSidebar}
           disabled={loading}
-          title={sidebarOpen ? 'Close browser' : 'Browse S3'}
+          title={sidebarOpen ? 'Close browser' : 'Browse tables'}
           style={{
             background: sidebarOpen ? 'rgba(45,212,191,0.2)' : 'rgba(45,212,191,0.1)',
             border: `1px solid ${sidebarOpen ? 'rgba(45,212,191,0.5)' : 'rgba(45,212,191,0.3)'}`,
