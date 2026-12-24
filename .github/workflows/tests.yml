@@ -1,0 +1,63 @@
+name: Tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+# A new push to a pull request cancels its older run. Runs on main are never cancelled.
+concurrency:
+  group: tests-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  backend:
+    name: Backend
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          version: "0.14.0" # Same as backend/Dockerfile
+          enable-cache: true
+          cache-dependency-glob: backend/uv.lock
+      - run: uv sync --locked
+      - run: uv run pytest
+
+  e2e:
+    name: End to end
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      COMPOSE_FILE: docker-compose.yml:docker-compose.local.yml
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      # Shorter than the job timeout, so a hanging run still gets its logs and artifacts saved
+      - name: Run the end-to-end tests
+        timeout-minutes: 20
+        run: docker compose -f docker-compose.yml -f docker-compose.local.yml run --rm e2e
+      - name: Print the Compose logs
+        if: failure()
+        run: docker compose logs --no-color --timestamps
+      - name: Upload screenshots and traces
+        if: failure()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: e2e-artifacts
+          path: e2e/artifacts/
+          if-no-files-found: ignore
+          retention-days: 7
+      - name: Remove the containers
+        if: always()
+        run: docker compose --profile e2e down --volumes --remove-orphans

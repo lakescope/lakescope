@@ -1,5 +1,7 @@
 # LakeScope
 
+[![Tests](https://github.com/lakescope/lakescope/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/lakescope/lakescope/actions/workflows/tests.yml?query=branch%3Amain)
+
 Delta Lake transaction log visualizer — reads directly from `_delta_log/` via **delta-rs** + **boto3**. No Spark required.
 
 [![LakeScope demo: browsing S3, checking file sizes and table health, and finding a delete in the commit history](docs/demo.gif)](docs/demo.mp4)
@@ -225,6 +227,8 @@ The reader lives in `backend/src/delta_reader.py`. Swap `DeltaTable` for a diffe
 1. Fork and create a feature branch
 2. Run backend + frontend locally (see above), and the backend and end-to-end tests
 3. Open a pull request — describe what and why
+
+GitHub runs the backend and end-to-end tests on every pull request. If an end-to-end test fails, download its screenshots and traces from the `e2e-artifacts` artifact on the run's summary page.
 
 ## License
 
