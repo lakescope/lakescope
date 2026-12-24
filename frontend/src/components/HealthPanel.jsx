@@ -6,13 +6,19 @@ export default function HealthPanel({ health, loading, error }) {
   if (error) return <div style={s.card}><div style={s.cardTitle}>◈ table health</div><div style={{ color: 'var(--red)', fontSize: 12 }}>⚠ {error}</div></div>
   if (!health) return null
 
-  const { last_vacuum, last_optimize, last_checkpoint_version, current_version, versions_since_checkpoint, last_schema_change, commits_searched, commits_skipped } = health
+  const { last_vacuum, last_optimize, last_checkpoint_version, current_version, versions_since_checkpoint, checkpoint_interval, checkpoint_known, last_schema_change, commits_searched, commits_skipped } = health
 
   // The backend searches only the newest commits, so "not found" is not always "never"
   const partialSearch = commits_searched != null && current_version >= commits_searched
   const notFound = commits_skipped ? 'not found' : partialSearch ? `not in last ${commits_searched}` : 'never'
 
-  const checkpointOk = versions_since_checkpoint <= 10
+  const noCheckpoint = checkpoint_known && last_checkpoint_version == null
+  const checkpointLag = checkpoint_known && versions_since_checkpoint > checkpoint_interval
+  const checkpointOk = checkpoint_known && !checkpointLag
+  const checkpointLabel = !checkpoint_known ? 'checkpoint unknown'
+    : checkpointLag ? 'checkpoint lag'
+    : noCheckpoint ? 'no checkpoint due yet'
+    : 'checkpoints healthy'
   const vacuumOld = !last_vacuum
 
   return (
@@ -23,9 +29,10 @@ export default function HealthPanel({ health, loading, error }) {
         <SmallMetric label="current version" value={`v${current_version}`} />
         <SmallMetric
           label="last checkpoint"
-          value={`v${last_checkpoint_version}`}
-          sub={`${versions_since_checkpoint} versions ago`}
-          accent={checkpointOk ? 'var(--green)' : 'var(--amber)'}
+          value={!checkpoint_known ? 'unknown' : noCheckpoint ? 'none' : `v${last_checkpoint_version}`}
+          sub={!checkpoint_known ? 'could not be determined'
+            : `${versions_since_checkpoint} ${noCheckpoint ? 'commit' : 'version'}${versions_since_checkpoint === 1 ? '' : 's'}${noCheckpoint ? '' : ' ago'}`}
+          accent={!checkpointOk ? 'var(--amber)' : noCheckpoint ? 'var(--text)' : 'var(--green)'}
         />
         <SmallMetric
           label="last vacuum"
@@ -64,7 +71,7 @@ export default function HealthPanel({ health, loading, error }) {
       )}
 
       <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-        <StatusPill ok={checkpointOk} label={checkpointOk ? 'checkpoints healthy' : 'checkpoint lag'} />
+        <StatusPill ok={checkpointOk} warn={!checkpointOk} label={checkpointLabel} />
         <StatusPill ok={!vacuumOld} label={vacuumOld ? (commits_skipped ? 'vacuum not found' : partialSearch ? 'no recent vacuum' : 'vacuum never run') : 'vacuum ok'} />
         {last_optimize && <StatusPill ok label="optimize has run" />}
         {last_schema_change &&
