@@ -10,6 +10,7 @@ from deltalake import DeltaTable
 from typing import Optional
 import logging
 
+from lakescope import findings
 from lakescope.local_paths import LocalLogClient, is_local
 
 log = logging.getLogger("delta_reader")
@@ -287,6 +288,20 @@ class DeltaReader:
         log.info("Add actions loaded: %d files", len(result.get("path", [])))
         return result
 
+    def _partitions(self, dt: DeltaTable) -> Optional[list[findings.Partition]]:
+        """The live files per partition, or None if they cannot be read. Makes no S3 requests."""
+        try:
+            table = dt.get_add_actions(flatten=True)
+            columns = [table.column(f"partition.{name}").to_pylist() for name in dt.metadata().partition_columns]
+            sizes = table.column("size_bytes").to_pylist()
+            return findings.group_partitions(sizes, zip(*columns, strict=True) if columns else None)
+        except BaseException as e:
+            # Panics in delta-rs derive from BaseException and have no importable class
+            if not isinstance(e, Exception) and type(e).__name__ != "PanicException":
+                raise
+            log.warning("Could not read the files for the health rules: %s", e)
+            return None
+
     # -------------------------------------------------------------------------
     # S3/boto3 fallback helpers (used when checkpoint parquet is unreadable)
     # -------------------------------------------------------------------------
@@ -409,6 +424,24 @@ class DeltaReader:
             "checkpoint_interval": _checkpoint_interval(configuration),
             "checkpoint_known": known,
         }
+
+    def _findings(
+        self, version: int, checkpoint: dict, configuration: Optional[dict], partition_columns: list[str],
+        partitions: Optional[list[findings.Partition]], history: list[dict],
+    ) -> dict:
+        """The findings fields of the health API, from data that is already loaded."""
+        return findings.evaluate(findings.TableState(
+            path=self.path,
+            current_version=version,
+            now_ms=int(datetime.now(timezone.utc).timestamp() * 1000),
+            configuration=configuration,
+            partition_columns=partition_columns,
+            partitions=partitions,
+            commits=[_finding_commit(entry) for entry in history],
+            versions_since_checkpoint=checkpoint["versions_since_checkpoint"],
+            checkpoint_interval=checkpoint["checkpoint_interval"],
+            has_checkpoint=checkpoint["last_checkpoint_version"] is not None,
+        ))
 
     def _list_log_versions(self, s3, from_version: int, max_results: int = 500) -> list[int]:
         """List _delta_log/*.json version numbers at or after from_version."""
@@ -669,8 +702,8 @@ class DeltaReader:
         try:
             dt = self._load()
             version = dt.version()
-            history = dt.history(limit=MAX_HEALTH_COMMITS)
-            configuration = dt.metadata().configuration
+            history = list(dt.history(limit=MAX_HEALTH_COMMITS))  # read twice below
+            metadata = dt.metadata()
         except Exception as e:
             if not _is_checkpoint_error(e):
                 raise
@@ -691,9 +724,13 @@ class DeltaReader:
             if last_vacuum and last_optimize and last_schema_change:
                 break
 
+        configuration = metadata.configuration or {}
+        checkpoint = self._checkpoint_health(self._s3(), version, configuration)
         return {
             "current_version": version,
-            **self._checkpoint_health(self._s3(), version, configuration),
+            **checkpoint,
+            **self._findings(version, checkpoint, configuration, metadata.partition_columns,
+                             self._partitions(dt), history),
             "commits_searched": MAX_HEALTH_COMMITS,
             "commits_skipped": 0,
             "last_vacuum": _fmt_health_entry(last_vacuum),
@@ -716,6 +753,7 @@ class DeltaReader:
         last_schema_change = None
         metadata = None
         commits_skipped = 0
+        history = []
 
         for v in reversed(versions):
             try:
@@ -734,7 +772,9 @@ class DeltaReader:
                 "timestamp": ci.get("timestamp"),
                 "operation": op,
                 "operationMetrics": ci.get("operationMetrics") or {},
+                "operationParameters": ci.get("operationParameters") or {},
             }
+            history.append(entry)
             if last_vacuum is None and "VACUUM" in op:
                 last_vacuum = entry
             if last_optimize is None and op in ("OPTIMIZE", "REORG"):
@@ -749,11 +789,15 @@ class DeltaReader:
             try:
                 metadata = next((a["metaData"] for a in self._read_log_json(s3, 0) if "metaData" in a), None)
             except CommitTooLarge:
-                pass  # only the checkpoint interval is needed, and that has a default
+                pass  # the checkpoint interval has a default, and the vacuum rule is not evaluated
 
+        configuration = None if metadata is None else metadata.get("configuration") or {}
+        checkpoint = self._checkpoint_health(s3, current_version, configuration)
         return {
             "current_version": current_version,
-            **self._checkpoint_health(s3, current_version, (metadata or {}).get("configuration")),
+            **checkpoint,
+            **self._findings(current_version, checkpoint, configuration,
+                             (metadata or {}).get("partitionColumns") or [], None, history),
             "commits_searched": MAX_HEALTH_COMMITS,
             "commits_skipped": commits_skipped,
             "last_vacuum": _fmt_health_entry(last_vacuum),
@@ -777,6 +821,18 @@ def _unread_commit(version: int) -> dict:
         "size_bytes": None,
         "parameters": {"note": "Commit file is too large to read"},
     }
+
+
+def _finding_commit(entry: dict) -> findings.Commit:
+    operation = entry.get("operation") or ""
+    return findings.Commit(
+        version=entry.get("version"),
+        timestamp=entry.get("timestamp"),
+        operation=operation,
+        removed_files=findings.removed_files(
+            operation, entry.get("operationParameters") or {}, _commit_metrics(entry)["num_removed_files"],
+        ),
+    )
 
 
 def _fmt_health_entry(h: Optional[dict]) -> Optional[dict]:

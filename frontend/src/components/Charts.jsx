@@ -133,7 +133,6 @@ export function FileSizeChart({ filesData }) {
     { label: '> 128 MB', key: '>128MB', good: true },
   ]
   const total = Object.values(buckets).reduce((a, b) => a + b, 0) || 1
-  const smallPct = Math.round(((buckets['<1MB'] || 0) + (buckets['1-10MB'] || 0)) / total * 100)
 
   return (
     <div data-testid="file-sizes" style={s.card}>
@@ -152,14 +151,6 @@ export function FileSizeChart({ filesData }) {
           </div>
         )
       })}
-      {smallPct > 30 && (
-        <div style={{
-          marginTop: 8, fontSize: 11, color: 'var(--amber)', fontFamily: 'var(--font-sans)',
-          background: 'var(--amber-dim)', borderRadius: 'var(--radius)', padding: '6px 10px',
-        }}>
-          ⚠ {smallPct}% of files below 10 MB — consider running OPTIMIZE
-        </div>
-      )}
     </div>
   )
 }

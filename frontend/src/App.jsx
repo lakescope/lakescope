@@ -317,7 +317,7 @@ export default function App() {
                 label="avg file size"
                 value={fmt(info.data.avg_file_size_bytes, { bytes: true })}
                 accent={info.data.avg_file_size_bytes < 10_485_760 ? 'var(--amber)' : undefined}
-                tooltip="Average size per live file. Files under 10 MB indicate fragmentation — run OPTIMIZE to compact them into larger files for better read performance." />
+                tooltip="Average size per live file. The table health panel says whether OPTIMIZE would help." />
               <Metric
                 label="total rows"
                 value={info.data.total_rows != null ? fmt(info.data.total_rows, { rows: true }) : '—'}
