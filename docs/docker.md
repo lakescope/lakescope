@@ -1,6 +1,6 @@
 # Run LakeScope with Docker
 
-Docker Compose runs the UI and the backend as two containers. For most uses `uvx lakescope` is simpler; see the [quick start](../README.md#quick-start).
+Docker Compose runs the UI and the backend as two containers. To run LakeScope without Docker, or to open local tables, see the [quick start](../README.md#quick-start).
 
 [Back to the README](../README.md)
 

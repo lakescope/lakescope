@@ -1,6 +1,6 @@
 # LakeScope
 
-**Find out why your Delta table is slow, or where its rows went. One command, no Spark.**
+**Find out why your Delta table is slow, or where its rows went. No Spark needed.**
 
 [![Tests](https://github.com/lakescope/lakescope/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/lakescope/lakescope/actions/workflows/tests.yml?query=branch%3Amain)
 
@@ -12,12 +12,20 @@ LakeScope reads a Delta Lake table's transaction log, on S3 or on your own disk,
 
 ## Quick start
 
-With [uv](https://docs.astral.sh/uv/getting-started/installation/) installed, one command starts LakeScope on your computer and opens the table in your browser. You do not need Docker, Node.js or a clone of this repository.
+You need Git, [uv](https://docs.astral.sh/uv/getting-started/installation/) and Node.js 20 or newer. Build LakeScope once:
 
 ```bash
-uvx lakescope demo                    # sample tables, no AWS account
-uvx lakescope ./my_table              # a table on disk
-uvx lakescope s3://bucket/my_table    # a table on S3
+git clone https://github.com/lakescope/lakescope
+cd lakescope
+scripts/build-package.sh
+```
+
+Then start it from the same folder. It opens the table in your browser:
+
+```bash
+uvx --from backend/dist/lakescope-*.whl lakescope demo                    # sample tables, no AWS account
+uvx --from backend/dist/lakescope-*.whl lakescope ./my_table              # a table on disk
+uvx --from backend/dist/lakescope-*.whl lakescope s3://bucket/my_table    # a table on S3
 ```
 
 - **Local tables**: give the folder that contains `_delta_log`. LakeScope reads only inside that folder; paths and symlinks that lead out of it are refused.
@@ -26,7 +34,7 @@ uvx lakescope s3://bucket/my_table    # a table on S3
 - **Read-only**: LakeScope never writes to your tables. It suggests commands, and you run them.
 - **Port**: 8400, or a free one if that is taken. Choose one with `--port`. Use `--no-browser` to only print the address.
 
-To run it as a container instead, see [Docker](docs/docker.md).
+To run it in containers instead, with only Docker installed, see [Docker](docs/docker.md).
 
 ## Why LakeScope
 
