@@ -1,4 +1,4 @@
-import { test, expect, ORDERS, BROKEN, MISSING, LATEST, OPERATIONS } from './fixtures.js'
+import { test, expect, ORDERS, BROKEN, CUSTOMERS, MISSING, LATEST, OPERATIONS } from './fixtures.js'
 
 const TABLE_ENDPOINTS = ['info', 'history', 'schema', 'files', 'health']
 
@@ -91,6 +91,15 @@ test.describe('broken: checkpoint unreadable, so the JSON log is read', () => {
 test('browse lists both tables', async ({ request }) => {
   const listing = await getJson(request, 'browse', { prefix: 's3://lake/team/' })
   expect(listing.tables).toEqual([`${BROKEN}/`, `${ORDERS}/`])
+})
+
+test('browse finds a table without the .delta suffix', async ({ request }) => {
+  expect(await getJson(request, 'browse', { prefix: 's3://lake/raw/' })).toMatchObject({
+    is_table: false, tables: [`${CUSTOMERS}/`], dirs: [], truncated: false,
+  })
+  expect(await getJson(request, 'browse', { prefix: CUSTOMERS })).toMatchObject({
+    is_table: true, tables: [], dirs: [], truncated: false,
+  })
 })
 
 for (const endpoint of TABLE_ENDPOINTS) {

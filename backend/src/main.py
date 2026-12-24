@@ -1,7 +1,9 @@
 import os
 import logging
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Annotated, Callable, TypeVar
 import boto3
+from botocore.config import Config as BotoConfig
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from src.delta_reader import S3_CLIENT_CONFIG, CommitTooLarge, DeltaReader, is_s3_unreachable
@@ -24,6 +26,11 @@ ALLOWED_BUCKETS = parse_allowed_buckets(os.getenv("ALLOWED_BUCKETS"))
 ALLOWED_HOSTS = ["localhost", "127.0.0.1"] + [
     h.strip() for h in os.getenv("ALLOWED_HOSTS", "").split(",") if h.strip()
 ]
+
+# Limits on the work one browse request can cause
+MAX_BROWSE_FOLDERS = 1000   # folders returned; each one costs an S3 request to see if it is a table
+MAX_BROWSE_PAGES = 10       # listing pages read, of up to 1000 files and folders each
+BROWSE_CHECKS = 16          # folders checked at the same time
 
 T = TypeVar("T")
 
@@ -106,6 +113,50 @@ def browse(prefix: TablePath = ""):
     return _respond("Browsing", lambda: _browse(prefix))
 
 
+def _is_table(s3, bucket: str, folder: str) -> bool:
+    """Whether a folder (a key prefix ending in "/", or "" for the bucket root) holds a Delta log."""
+    log_prefix = f"{folder}_delta_log/"
+    # Two keys, because the first can be the empty object that some tools create for a folder
+    page = s3.list_objects_v2(Bucket=bucket, Prefix=log_prefix, MaxKeys=2)
+    return any(obj["Key"] != log_prefix for obj in page.get("Contents", []))
+
+
+def _find_tables(s3, bucket: str, folders: list[str]) -> set[str]:
+    """Return those folders that are Delta tables. A folder that cannot be checked counts as a plain one."""
+    tables: set[str] = set()
+    failed: list[tuple[str, Exception]] = []
+    pool = ThreadPoolExecutor(max_workers=BROWSE_CHECKS)
+    try:
+        checks = {pool.submit(_is_table, s3, bucket, folder): folder for folder in folders}
+        for check in as_completed(checks):
+            try:
+                if check.result():
+                    tables.add(checks[check])
+            except Exception as e:
+                if is_s3_unreachable(e):
+                    raise  # the remaining checks would only wait again
+                failed.append((checks[check], e))
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+    if failed:
+        log.warning("Could not check %d of %d folders for a Delta log, such as %r: %s",
+                    len(failed), len(folders), *failed[0])
+    return tables
+
+
+def _list_folders(s3, bucket: str, key_prefix: str) -> tuple[list[str], bool]:
+    """Return the folders directly under a prefix, and whether a limit cut the list short."""
+    folders: list[str] = []
+    pages = s3.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=key_prefix, Delimiter="/")
+    for number, page in enumerate(pages, start=1):
+        folders += [cp["Prefix"] for cp in page.get("CommonPrefixes", [])]
+        if len(folders) > MAX_BROWSE_FOLDERS:
+            return folders[:MAX_BROWSE_FOLDERS], True
+        if number == MAX_BROWSE_PAGES:
+            return folders, page.get("IsTruncated", False)
+    return folders, False
+
+
 def _browse(prefix: str) -> dict:
     bucket, key_prefix = split_s3_uri(prefix.strip(), ALLOWED_BUCKETS)
     if key_prefix and not key_prefix.endswith("/"):
@@ -116,7 +167,8 @@ def _browse(prefix: str) -> dict:
     token = os.getenv("AWS_SESSION_TOKEN")
     region = AWS_REGION or "us-east-1"
 
-    s3_kwargs: dict = {"region_name": region, "config": S3_CLIENT_CONFIG}
+    config = S3_CLIENT_CONFIG.merge(BotoConfig(max_pool_connections=BROWSE_CHECKS))
+    s3_kwargs: dict = {"region_name": region, "config": config}
     if access_key and secret_key:
         s3_kwargs["aws_access_key_id"] = access_key
         s3_kwargs["aws_secret_access_key"] = secret_key
@@ -124,23 +176,16 @@ def _browse(prefix: str) -> dict:
             s3_kwargs["aws_session_token"] = token
 
     s3 = boto3.client("s3", **s3_kwargs)
-    paginator = s3.get_paginator("list_objects_v2")
-
-    dirs, tables = [], []
-    for page in paginator.paginate(
-        Bucket=bucket, Prefix=key_prefix, Delimiter="/",
-        PaginationConfig={"MaxItems": 500},
-    ):
-        for cp in page.get("CommonPrefixes", []):
-            key = cp["Prefix"]
-            full = f"s3://{bucket}/{key}"
-            if key.rstrip("/").endswith(".delta"):
-                tables.append(full)
-            else:
-                dirs.append(full)
+    folders, truncated = _list_folders(s3, bucket, key_prefix)
+    tables = _find_tables(s3, bucket, [key_prefix, *folders])
+    is_table = key_prefix in tables
+    if is_table:
+        folders = [f for f in folders if f != f"{key_prefix}_delta_log/"]
 
     return {
         "prefix": f"s3://{bucket}/{key_prefix}",
-        "dirs": sorted(dirs),
-        "tables": sorted(tables),
+        "is_table": is_table,
+        "dirs": sorted(f"s3://{bucket}/{f}" for f in folders if f not in tables),
+        "tables": sorted(f"s3://{bucket}/{f}" for f in folders if f in tables),
+        "truncated": truncated,
     }

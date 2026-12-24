@@ -12,7 +12,7 @@ BROKEN_CHECKPOINT_TABLE = f"s3://{BUCKET}/{BROKEN_KEY}"
 
 @pytest.fixture(scope="session", autouse=True)
 def s3(tmp_path_factory):
-    """Local S3 emulator holding two Delta tables; tests never reach AWS."""
+    """Local S3 emulator holding the sample Delta tables; tests never reach AWS."""
     server = ThreadedMotoServer(ip_address="127.0.0.1", port=0, verbose=False)
     server.start()
     host, port = server.get_host_and_port()

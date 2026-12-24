@@ -2,7 +2,7 @@ import React, { useState } from 'react'
 
 export default function S3Sidebar({ currentPath, onSelect, onClose }) {
   const [inputVal, setInputVal] = useState(() =>
-    currentPath ? currentPath.replace(/[^/]+\.delta\/?$/, '') : 's3://'
+    currentPath ? currentPath.replace(/[^/]+\/?$/, '') : 's3://'
   )
   const [prefix, setPrefix] = useState('')
   const [data, setData] = useState(null)
@@ -161,7 +161,21 @@ export default function S3Sidebar({ currentPath, onSelect, onClose }) {
             {prefix.replace(/^s3:\/\/[^/]+\/$/, '') !== '' && (
               <SidebarRow icon="↑" label=".." onClick={goUp} />
             )}
-            {data.tables.length === 0 && data.dirs.length === 0 && (
+            {data.is_table && (
+              <SidebarRow
+                icon="△" label="load this table"
+                isTable active={isActive(data.prefix)}
+                onClick={() => onSelect(data.prefix)}
+              />
+            )}
+            {data.truncated && (
+              <div data-testid="browse-truncated" style={{
+                color: 'var(--amber)', fontSize: 11, padding: '6px', fontFamily: 'var(--font-sans)', lineHeight: 1.5,
+              }}>
+                ⚑ Too many files or folders to show them all. Enter a more specific prefix.
+              </div>
+            )}
+            {!data.is_table && !data.truncated && data.tables.length === 0 && data.dirs.length === 0 && (
               <div style={{ color: 'var(--muted)', fontSize: 11, padding: '12px 6px', fontFamily: 'var(--font-sans)' }}>
                 no tables found here
               </div>
