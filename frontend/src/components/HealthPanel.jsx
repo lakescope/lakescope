@@ -19,7 +19,10 @@ export default function HealthPanel({ health, loading, error }) {
     : checkpointLag ? 'checkpoint lag'
     : noCheckpoint ? 'no checkpoint due yet'
     : 'checkpoints healthy'
-  const vacuumOld = !last_vacuum
+  // Spark often leaves VACUUM out of the log, so a missing entry is not a problem to report
+  const [vacuumMissing, vacuumMissingLabel] = commits_skipped ? ['not found', 'vacuum not found']
+    : partialSearch ? [notFound, `no vacuum in last ${commits_searched} commits`]
+    : ['not in log', 'no vacuum in log']
 
   return (
     <div style={s.card}>
@@ -36,9 +39,8 @@ export default function HealthPanel({ health, loading, error }) {
         />
         <SmallMetric
           label="last vacuum"
-          value={last_vacuum ? `v${last_vacuum.version}` : notFound}
+          value={last_vacuum ? `v${last_vacuum.version}` : vacuumMissing}
           sub={last_vacuum ? fmtTs(last_vacuum.timestamp) : ''}
-          accent={vacuumOld ? 'var(--red)' : 'var(--text)'}
         />
         <SmallMetric
           label="last optimize"
@@ -46,6 +48,12 @@ export default function HealthPanel({ health, loading, error }) {
           sub={last_optimize ? fmtTs(last_optimize.timestamp) : ''}
         />
       </div>
+
+      {!last_vacuum && (
+        <div data-testid="health-vacuum-note" style={{ fontSize: 11, color: 'var(--muted)', marginBottom: 8 }}>
+          Spark does not log VACUUM on S3 by default, so it may have run.
+        </div>
+      )}
 
       {commits_skipped > 0 && (
         <div style={{ fontSize: 11, color: 'var(--amber)', marginBottom: 8 }}>
@@ -72,7 +80,7 @@ export default function HealthPanel({ health, loading, error }) {
 
       <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
         <StatusPill ok={checkpointOk} warn={!checkpointOk} label={checkpointLabel} />
-        <StatusPill ok={!vacuumOld} label={vacuumOld ? (commits_skipped ? 'vacuum not found' : partialSearch ? 'no recent vacuum' : 'vacuum never run') : 'vacuum ok'} />
+        <StatusPill ok={!!last_vacuum} label={last_vacuum ? 'vacuum ok' : vacuumMissingLabel} />
         {last_optimize && <StatusPill ok label="optimize has run" />}
         {last_schema_change &&
           <StatusPill ok={false} warn label={`schema changed v${last_schema_change.version}`} />}
@@ -104,12 +112,13 @@ function SmallMetric({ label, value, sub, accent }) {
   )
 }
 
+/** Green if ok, amber if warn, otherwise neutral. */
 function StatusPill({ ok, warn, label }) {
-  const color = warn ? 'var(--amber)' : ok ? 'var(--green)' : 'var(--red)'
-  const bg = warn ? 'var(--amber-dim)' : ok ? 'var(--green-dim)' : 'var(--red-dim)'
-  const icon = warn ? '⚑' : ok ? '✓' : '✗'
-  const shadow = warn ? 'var(--shadow-glow-amber)' : ok ? 'var(--shadow-glow-green)' : 'var(--shadow-glow-red)'
-  const borderColor = warn ? 'rgba(251,191,36,0.4)' : ok ? 'rgba(74,222,128,0.4)' : 'rgba(248,113,113,0.4)'
+  const color = warn ? 'var(--amber)' : ok ? 'var(--green)' : 'var(--muted2)'
+  const bg = warn ? 'var(--amber-dim)' : ok ? 'var(--green-dim)' : 'var(--gray-dim)'
+  const icon = warn ? '⚑' : ok ? '✓' : '–'
+  const shadow = warn ? 'var(--shadow-glow-amber)' : ok ? 'var(--shadow-glow-green)' : 'none'
+  const borderColor = warn ? 'rgba(251,191,36,0.4)' : ok ? 'rgba(74,222,128,0.4)' : 'var(--border)'
   return (
     <span style={{
       fontSize: 11, padding: '3px 9px', background: bg, color,

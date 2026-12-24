@@ -13,7 +13,7 @@ A Delta table's transaction log records everything that happened to it, but as r
 | Question | Where to look |
 |---|---|
 | Why are queries on this table getting slower? | File count over versions and file-size distribution show small files piling up |
-| Is maintenance actually running? | The health panel shows the last OPTIMIZE, VACUUM and checkpoint |
+| Is maintenance actually running? | The health panel shows the last OPTIMIZE and checkpoint, and the last VACUUM [if the writer logged it](#vacuum-in-the-health-panel) |
 | Rows are missing. What happened? | Filter the timeline to deletes to see when it ran, which job or user ran it, and its predicate |
 | Is the data fresh? | The freshness card shows the time since the last data change |
 | What does the table look like now? | The schema panel lists columns, types and generated-column expressions |
@@ -24,7 +24,7 @@ To show a colleague what you found, send them the URL: it opens the same table a
 
 - Commit history timeline with operation filtering
 - Schema viewer, file-size distribution, and commit frequency heatmap
-- Vacuum, optimize, and checkpoint health panel
+- Optimize, checkpoint, and logged vacuum health panel
 - S3 bucket browser that finds Delta tables, whatever their folder is called
 - URL-as-state — share a link to a specific table + commit
 - Keyboard shortcuts (`j/k` to scrub commits, `⌘K` to focus path, `?` for cheatsheet)
@@ -72,7 +72,7 @@ Use AWS credentials limited to read access on the buckets you want to inspect.
 
 ## Run locally without AWS
 
-Starts LakeScope with a local S3 emulator ([moto](https://docs.getmoto.org/)) and three sample tables.
+Starts LakeScope with a local S3 emulator ([moto](https://docs.getmoto.org/)) and four sample tables.
 
 You need Docker with Compose v2 **and a running Docker daemon** (for example Docker Desktop or Colima); the command-line client alone is not enough. You do not need an AWS account, Node.js or uv.
 
@@ -88,7 +88,8 @@ Open **http://localhost:3000** and paste one of the sample paths:
 |---|---|
 | `s3://lake/team/orders.delta` | A partitioned table with 14 commits, including WRITE, OPTIMIZE and VACUUM |
 | `s3://lake/team/broken.delta` | The same table with an unreadable checkpoint, so LakeScope reads the JSON log and has no file statistics |
-| `s3://lake/raw/customers` | A small table whose folder name does not end in `.delta` |
+| `s3://lake/raw/customers` | A small table whose folder name does not end in `.delta`. It has no VACUUM in its log |
+| `s3://lake/test/no-vacuum-broken.delta` | The customers table with an unreadable checkpoint |
 
 This setup always uses fixed dummy credentials, never the AWS settings in your shell. Compose may warn that `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` are not set; you can ignore that here.
 
@@ -178,7 +179,7 @@ Open **http://localhost:5173**
 | `GET /api/history?path=s3://…&limit=N` | Commit history (newest first); `N` is 1–1000, default 100 |
 | `GET /api/schema?path=s3://…` | Current schema fields |
 | `GET /api/files?path=s3://…` | Active files + size-bucket distribution; `num_records` counts every row stored in the file, including those a deletion vector marks as deleted |
-| `GET /api/health?path=s3://…` | Vacuum, optimize, checkpoint status (searches the newest 1000 commits) |
+| `GET /api/health?path=s3://…` | Vacuum, optimize, checkpoint status (searches the newest 1000 commits). `last_vacuum` is `null` if [no VACUUM is in the log](#vacuum-in-the-health-panel) |
 | `GET /api/browse?prefix=s3://…` | List folders (`dirs`) and Delta tables (`tables`) under a prefix; see [Browsing](#browsing) |
 
 ### Browsing
@@ -204,6 +205,16 @@ The health panel and `/api/health` report the newest complete checkpoint found i
 | `checkpoint_known` | `false` if the checkpoint could not be determined: the log listing was refused, or stopped at its limit of 20,000 files |
 
 The panel warns about checkpoint lag when more commits than `checkpoint_interval` have passed. The default of 100 is the one delta-rs uses. Spark normally writes a checkpoint every 10 commits, so for Spark tables that do not set the property the warning comes late; the panel always shows the actual number.
+
+## VACUUM in the health panel
+
+The health panel and `/api/health` can show a VACUUM only if the writer logged it, and Spark on S3 usually does not. If the panel says "not in log" (`last_vacuum` is `null`), VACUUM may still have run.
+
+- **Open-source Delta Lake on Spark** does not log VACUUM on S3 unless `spark.databricks.delta.vacuum.logging.enabled` is `true`. Versions before 2.3 never log it.
+- **Databricks** [logs it by default](https://docs.databricks.com/aws/en/delta/vacuum#audit-information) for Unity Catalog managed tables, but not for external tables on S3.
+- **delta-rs** logs it.
+
+Before turning the setting on, make sure that all writers to the table can safely write at the same time: logging adds commits, and S3 needs [extra setup](https://docs.delta.io/delta-storage/) for writes from more than one Spark cluster.
 
 ## Extending
 
