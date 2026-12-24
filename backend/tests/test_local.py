@@ -11,9 +11,11 @@ from lakescope.sample_data.tables import (
     CUSTOMERS_KEY,
     NO_VACUUM_BROKEN_KEY,
     ORDERS_KEY,
+    SMALL_FILES_KEY,
     TYPES_KEY,
     build_all,
     build_customers,
+    build_small_files,
 )
 
 TABLE_ENDPOINTS = ["info", "history", "schema", "files", "health"]
@@ -72,6 +74,26 @@ def test_every_endpoint_reads_the_other_sample_tables(local, root, key):
     assert [c["version"] for c in get(local, "history", root / key).json()] == list(range(latest, -1, -1))
     assert get(local, "schema", root / key).json()[0]["name"] == "id"
     assert get(local, "health", root / key).json()["checkpoint_known"] is True
+
+
+@pytest.mark.parametrize("key, problems, not_evaluated", [
+    (ORDERS_KEY, [], []),
+    (CUSTOMERS_KEY, [], []),
+    (TYPES_KEY, [], []),  # partitioned, but without files
+    (SMALL_FILES_KEY, ["small_files"], []),
+    (BROKEN_KEY, [], ["small_files", "small_partitions", "uneven_partitions"]),
+])
+def test_health_findings_of_local_tables(local, root, key, problems, not_evaluated):
+    health = get(local, "health", root / key).json()
+    assert [f["id"] for f in health["findings"]] == problems
+    assert [n["id"] for n in health["not_evaluated"]] == not_evaluated
+
+
+def test_the_suggested_command_names_the_local_table(local, root):
+    table = root / "it`s mine"  # the folder above it has a space in its name
+    build_small_files(table)
+    [finding] = get(local, "health", table).json()["findings"]
+    assert finding["command"] == f"OPTIMIZE delta.`{root.as_posix()}/it``s mine`"
 
 
 def test_oversized_local_commit_is_not_read(local, root, monkeypatch):

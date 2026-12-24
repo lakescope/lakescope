@@ -50,7 +50,7 @@ for (const [name, path] of [['', ORDERS], [' when the checkpoint is unreadable',
   test(`a logged VACUUM is shown with its version and time${name}`, async ({ page }) => {
     await open(page, path)
     await expect(metric(page)).toContainText(/v12.*\d{2}:\d{2}/)
-    await expect(page.getByText('✓ vacuum ok', { exact: true })).toBeVisible()
+    await expect(page.getByText('✓ vacuum has run', { exact: true })).toBeVisible()
     await expect(note(page)).toHaveCount(0)
   })
 }

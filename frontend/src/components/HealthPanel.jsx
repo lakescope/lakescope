@@ -1,5 +1,6 @@
 import React from 'react'
 import { s, Spinner, fmtTs, fmt } from './ui.jsx'
+import Findings from './Findings.jsx'
 
 export default function HealthPanel({ health, loading, error }) {
   if (loading) return <div style={s.card}><div style={s.cardTitle}>◈ table health</div><Spinner /></div>
@@ -26,7 +27,9 @@ export default function HealthPanel({ health, loading, error }) {
 
   return (
     <div style={s.card}>
-      <div style={s.cardTitle}>◈ vacuum &amp; checkpoint health</div>
+      <div style={s.cardTitle}>◈ table health</div>
+
+      <Findings findings={health.findings} notEvaluated={health.not_evaluated} />
 
       <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8, marginBottom: 12 }}>
         <SmallMetric label="current version" value={`v${current_version}`} />
@@ -80,7 +83,7 @@ export default function HealthPanel({ health, loading, error }) {
 
       <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
         <StatusPill ok={checkpointOk} warn={!checkpointOk} label={checkpointLabel} />
-        <StatusPill ok={!!last_vacuum} label={last_vacuum ? 'vacuum ok' : vacuumMissingLabel} />
+        <StatusPill ok={!!last_vacuum} label={last_vacuum ? 'vacuum has run' : vacuumMissingLabel} />
         {last_optimize && <StatusPill ok label="optimize has run" />}
         {last_schema_change &&
           <StatusPill ok={false} warn label={`schema changed v${last_schema_change.version}`} />}

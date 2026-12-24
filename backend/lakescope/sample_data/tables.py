@@ -12,7 +12,8 @@ BROKEN_KEY = "team/broken.delta"
 CUSTOMERS_KEY = "raw/customers"  # no .delta suffix, which is only a convention
 NO_VACUUM_BROKEN_KEY = "test/no-vacuum-broken.delta"
 TYPES_KEY = "test/types.delta"
-KEYS = (ORDERS_KEY, BROKEN_KEY, CUSTOMERS_KEY, NO_VACUUM_BROKEN_KEY, TYPES_KEY)
+SMALL_FILES_KEY = "test/small-files.delta"
+KEYS = (ORDERS_KEY, BROKEN_KEY, CUSTOMERS_KEY, NO_VACUUM_BROKEN_KEY, TYPES_KEY, SMALL_FILES_KEY)
 
 
 def _table(**columns: list) -> Table:
@@ -80,6 +81,12 @@ def build_types(table: Path) -> None:
     )
 
 
+def build_small_files(table: Path) -> None:
+    """Write a table to a local folder: 12 commits of one row, so 12 small files that OPTIMIZE could merge."""
+    for i in range(12):
+        write_deltalake(str(table), _table(id=[i]), mode="append", name="small-files")
+
+
 def break_checkpoint(table: Path) -> None:
     """Make the table's checkpoint unreadable, so LakeScope falls back to the JSON log."""
     checkpoints = list((table / "_delta_log").glob("*.checkpoint.parquet"))
@@ -110,6 +117,7 @@ def build_all(root: Path) -> None:
     DeltaTable(str(root / NO_VACUUM_BROKEN_KEY)).create_checkpoint()
     break_checkpoint(root / NO_VACUUM_BROKEN_KEY)
     build_types(root / TYPES_KEY)
+    build_small_files(root / SMALL_FILES_KEY)
 
 
 def seed(s3, workdir: Path) -> None:

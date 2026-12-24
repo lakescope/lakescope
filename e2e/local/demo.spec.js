@@ -39,3 +39,10 @@ test('the browser lists the other local tables and stays in the opened folder', 
   await up.click()
   await expect(up).toHaveCount(0)
 })
+
+test('a problem of a local table is explained, with a command for its path', async ({ page, request }) => {
+  const path = `${await demoFolder(request)}test/small-files.delta`
+  await page.goto(`/?${new URLSearchParams({ path })}`)
+  await expect(page.getByTestId('finding-small_files')).toContainText('merge 12 files into about 1.')
+  await expect(page.getByTestId('finding-small_files')).toContainText(`OPTIMIZE delta.\`${path}\``)
+})

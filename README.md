@@ -31,7 +31,7 @@ A Delta table's transaction log records everything that happened to it, but as r
 
 | Question | Where to look |
 |---|---|
-| Why are queries on this table getting slower? | File count over versions and file-size distribution show small files piling up |
+| Why are queries on this table getting slower? | The health panel [explains problems](#health-findings) such as small files, and suggests a fix |
 | Is maintenance actually running? | The health panel shows the last OPTIMIZE and checkpoint, and the last VACUUM [if the writer logged it](#vacuum-in-the-health-panel) |
 | Rows are missing. What happened? | Filter the timeline to deletes to see when it ran, which job or user ran it, and its predicate |
 | Is the data fresh? | The freshness card shows the time since the last data change |
@@ -43,8 +43,8 @@ To show a colleague what you found, send them the URL: it opens the same table a
 
 - Commit history timeline with operation filtering
 - Schema viewer, file-size distribution, and commit frequency heatmap
-- Optimize, checkpoint, and logged vacuum health panel
 - Tables on S3 or on your own disk
+- Table health panel: explains problems and suggests the fix, and shows the last optimize, checkpoint and logged vacuum
 - S3 bucket browser that finds Delta tables, whatever their folder is called
 - URL-as-state — share a link to a specific table + commit
 - Keyboard shortcuts (`j/k` to scrub commits, `⌘K` to focus path, `?` for cheatsheet)
@@ -91,7 +91,7 @@ Use AWS credentials limited to read access on the buckets you want to inspect.
 
 ## Run Docker without AWS
 
-Starts LakeScope with a local S3 emulator ([moto](https://docs.getmoto.org/)) and five sample tables.
+Starts LakeScope with a local S3 emulator ([moto](https://docs.getmoto.org/)) and six sample tables.
 
 You need Docker with Compose v2 **and a running Docker daemon** (for example Docker Desktop or Colima); the command-line client alone is not enough. You do not need an AWS account, Node.js or uv.
 
@@ -110,6 +110,7 @@ Open **http://localhost:3000** and paste one of the sample paths:
 | `s3://lake/raw/customers` | A small table whose folder name does not end in `.delta`. It has no VACUUM in its log |
 | `s3://lake/test/no-vacuum-broken.delta` | The customers table with an unreadable checkpoint |
 | `s3://lake/test/types.delta` | An empty table with nested, decimal, generated and commented columns, for the schema panel |
+| `s3://lake/test/small-files.delta` | 12 small files, so the health panel suggests OPTIMIZE |
 
 This setup always uses fixed dummy credentials, never the AWS settings in your shell. Compose may warn that `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` are not set; you can ignore that here.
 
@@ -208,7 +209,7 @@ The examples use S3. If LakeScope was started on a local folder, `path` and `pre
 | `GET /api/history?path=s3://…&limit=N` | Commit history (newest first); `N` is 1–1000, default 100 |
 | `GET /api/schema?path=s3://…` | Current schema fields; see [Column types](#column-types) |
 | `GET /api/files?path=s3://…` | Active files + size-bucket distribution; `num_records` counts every row stored in the file, including those a deletion vector marks as deleted |
-| `GET /api/health?path=s3://…` | Vacuum, optimize, checkpoint status (searches the newest 1000 commits). `last_vacuum` is `null` if [no VACUUM is in the log](#vacuum-in-the-health-panel) |
+| `GET /api/health?path=s3://…` | Vacuum, optimize, checkpoint status (searches the newest 1000 commits). `last_vacuum` is `null` if [no VACUUM is in the log](#vacuum-in-the-health-panel). `findings` and `not_evaluated` are described under [Health findings](#health-findings) |
 | `GET /api/browse?prefix=s3://…` | List folders (`dirs`) and Delta tables (`tables`) under a prefix; see [Browsing](#browsing) |
 
 ### Column types
@@ -236,7 +237,28 @@ A folder is a Delta table if it contains files under `_delta_log/`; its name doe
 
 ## Large tables
 
-For tables with very large checkpoint parquet files (tens of millions of active files), `deltalake` may fail to load the table due to an S3 byte-range response decoding issue. LakeScope automatically falls back to reading `_delta_log/*.json` files directly via boto3 — history, schema, and health remain fully functional. File-count and size statistics are unavailable in fallback mode, and commit files larger than 64 MiB are not read: history lists them as `NOT READ`, health reports how many it skipped (`commits_skipped`), and info and schema return an error if such a commit might hold newer metadata.
+For tables with very large checkpoint parquet files (tens of millions of active files), `deltalake` may fail to load the table due to an S3 byte-range response decoding issue. LakeScope automatically falls back to reading `_delta_log/*.json` files directly via boto3 — history, schema, and health keep working. File-count and size statistics are unavailable in fallback mode, and so are the [health rules](#health-findings) that need them, and commit files larger than 64 MiB are not read: history lists them as `NOT READ`, health reports how many it skipped (`commits_skipped`), and info and schema return an error if such a commit might hold newer metadata.
+
+## Health findings
+
+The health panel and `/api/health` check each table against five rules. They use only the log data that is already loaded, so they need no additional S3 requests.
+
+| Rule (`id`) | Reported when | Suggestion |
+|---|---|---|
+| Small files (`small_files`) | Compaction would remove at least half of the files, and at least 10. The estimate for each partition is its total size divided by the target size, rounded up | `OPTIMIZE` |
+| Too many small partitions (`small_partitions`) | There are at least 100 partitions, and the median one is smaller than the target size. `OPTIMIZE` cannot merge files across partitions | Review the partitioning |
+| Uneven partitions (`uneven_partitions`) | There are at least 10 partitions, and the largest is more than 10 times the size of the median one | None, for information |
+| Checkpoint lag (`checkpoint_lag`) | More commits than the [checkpoint interval](#checkpoint-health) have passed | Check the writer's checkpoint settings |
+| No recent VACUUM (`no_recent_vacuum`) | A commit removed files longer ago than the retention period, and no later VACUUM is in the log. It [may have run without being logged](#vacuum-in-the-health-panel), so this is for information | `VACUUM` with the table's own retention |
+
+The target size is the table's `delta.targetFileSize`, or 128 MB. The retention period is its `delta.deletedFileRetentionDuration`, or 7 days. The limits are starting values based on judgement, not measurements; they are constants at the top of `backend/lakescope/findings.py`. The partition rules do not apply to unpartitioned tables, which includes tables with liquid clustering.
+
+- `findings` lists the problems. Each has an `id`, a `severity` (`warning` or `info`), a `title`, an `explanation` with the numbers, and a `command`, which is `null` if there is none.
+- `not_evaluated` lists the rules that lacked data, each with an `id`, a `title` and a `reason`. The first three rules need file sizes, which are missing in [fallback mode](#large-tables). The VACUUM rule needs the history since the last VACUUM, or since version 0 if there is none; older log files may have been cleaned up.
+
+The panel says "No problems found" only if every rule was evaluated.
+
+Commands are Spark SQL for you to copy; LakeScope is read-only and never runs them. Outside Databricks, your Spark setup may need `s3a://` instead of `s3://` in the path. For a local table, the command holds its full path, so run it in a Spark that can access that disk. **VACUUM permanently deletes files**: versions that need them can no longer be read with time travel.
 
 ## Checkpoint health
 
