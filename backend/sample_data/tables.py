@@ -10,6 +10,7 @@ from deltalake import DeltaTable, write_deltalake
 BUCKET = "lake"
 ORDERS_KEY = "team/orders.delta"
 BROKEN_KEY = "team/broken.delta"
+CUSTOMERS_KEY = "raw/customers"  # no .delta suffix, which is only a convention
 
 
 def _append_orders(table: Path, i: int) -> None:
@@ -36,6 +37,11 @@ def build_orders(table: Path) -> None:
     _append_orders(table, 10)
 
 
+def build_customers(table: Path) -> None:
+    """Write the customers table to a local folder: one commit with 3 rows."""
+    write_deltalake(str(table), pa.table({"id": [1, 2, 3], "name": ["Ada", "Grace", "Edsger"]}), name="customers")
+
+
 def break_checkpoint(table: Path) -> None:
     """Make the table's checkpoint unreadable, so LakeScope falls back to the JSON log."""
     checkpoints = list((table / "_delta_log").glob("*.checkpoint.parquet"))
@@ -56,10 +62,12 @@ def upload(s3, table: Path, bucket: str, key: str) -> None:
 
 
 def seed(s3, workdir: Path) -> None:
-    """Create the bucket and both tables. Safe to repeat: existing sample tables are replaced."""
+    """Create the bucket and the tables. Safe to repeat: existing sample tables are replaced."""
     s3.create_bucket(Bucket=BUCKET)
     table = workdir / "orders.delta"
     build_orders(table)
     upload(s3, table, BUCKET, ORDERS_KEY)
     break_checkpoint(table)
     upload(s3, table, BUCKET, BROKEN_KEY)
+    build_customers(workdir / "customers")
+    upload(s3, workdir / "customers", BUCKET, CUSTOMERS_KEY)

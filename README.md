@@ -25,7 +25,7 @@ To show a colleague what you found, send them the URL: it opens the same table a
 - Commit history timeline with operation filtering
 - Schema viewer, file-size distribution, and commit frequency heatmap
 - Vacuum, optimize, and checkpoint health panel
-- S3 bucket browser to navigate tables without typing paths
+- S3 bucket browser that finds Delta tables, whatever their folder is called
 - URL-as-state — share a link to a specific table + commit
 - Keyboard shortcuts (`j/k` to scrub commits, `⌘K` to focus path, `?` for cheatsheet)
 - Graceful degradation for very large tables whose checkpoint parquet exceeds S3 read limits
@@ -72,7 +72,7 @@ Use AWS credentials limited to read access on the buckets you want to inspect.
 
 ## Run locally without AWS
 
-Starts LakeScope with a local S3 emulator ([moto](https://docs.getmoto.org/)) and two sample tables.
+Starts LakeScope with a local S3 emulator ([moto](https://docs.getmoto.org/)) and three sample tables.
 
 You need Docker with Compose v2 **and a running Docker daemon** (for example Docker Desktop or Colima); the command-line client alone is not enough. You do not need an AWS account, Node.js or uv.
 
@@ -88,6 +88,7 @@ Open **http://localhost:3000** and paste one of the sample paths:
 |---|---|
 | `s3://lake/team/orders.delta` | A partitioned table with 14 commits, including WRITE, OPTIMIZE and VACUUM |
 | `s3://lake/team/broken.delta` | The same table with an unreadable checkpoint, so LakeScope reads the JSON log and has no file statistics |
+| `s3://lake/raw/customers` | A small table whose folder name does not end in `.delta` |
 
 This setup always uses fixed dummy credentials, never the AWS settings in your shell. Compose may warn that `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` are not set; you can ignore that here.
 
@@ -178,7 +179,14 @@ Open **http://localhost:5173**
 | `GET /api/schema?path=s3://…` | Current schema fields |
 | `GET /api/files?path=s3://…` | Active files + size-bucket distribution |
 | `GET /api/health?path=s3://…` | Vacuum, optimize, checkpoint status (searches the newest 1000 commits) |
-| `GET /api/browse?prefix=s3://…` | List subdirectories and Delta tables under a prefix |
+| `GET /api/browse?prefix=s3://…` | List folders (`dirs`) and Delta tables (`tables`) under a prefix; see [Browsing](#browsing) |
+
+### Browsing
+
+A folder is a Delta table if it contains files under `_delta_log/`; its name does not matter. A folder that LakeScope is not allowed to check is listed as a plain folder, and the backend log says so.
+
+- `is_table` is `true` if the prefix itself is a table. The browser then offers to load it.
+- `truncated` is `true` if the list is incomplete. One request returns at most 1,000 folders and reads at most 10 listing pages (10,000 files and folders). Use a more specific prefix to see the rest.
 
 ## Large tables
 

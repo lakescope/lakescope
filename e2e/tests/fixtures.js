@@ -3,6 +3,7 @@ import { test as base, expect } from '@playwright/test'
 // The sample tables, as built by backend/sample_data/tables.py
 export const ORDERS = 's3://lake/team/orders.delta'
 export const BROKEN = 's3://lake/team/broken.delta'
+export const CUSTOMERS = 's3://lake/raw/customers'
 export const MISSING = 's3://lake/team/missing.delta'
 export const LATEST = 13
 export const OPERATIONS = [

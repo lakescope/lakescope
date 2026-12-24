@@ -1,4 +1,4 @@
-import { test, expect, ORDERS, BROKEN, MISSING, LATEST } from './fixtures.js'
+import { test, expect, ORDERS, BROKEN, CUSTOMERS, MISSING, LATEST } from './fixtures.js'
 
 const timeline = page => page.getByTestId('commit-timeline')
 const rows = page => timeline(page).getByTestId('commit-row')
@@ -77,6 +77,41 @@ test('a table can be loaded from the S3 browser', async ({ page }) => {
   await expectSelected(page, LATEST)
   await expect(page.getByTestId('metric-total-rows')).toContainText('22')
   await expect(page.getByLabel('Table path')).toHaveValue(/^s3:\/\/lake\/team\/orders\.delta\/?$/)
+})
+
+async function browse(page, prefix) {
+  await page.goto('/')
+  await page.getByRole('button', { name: 'browse' }).click()
+  const browser = page.getByTestId('s3-browser')
+  await browser.getByLabel('Bucket prefix').fill(prefix)
+  await browser.getByRole('button', { name: 'go', exact: true }).click()
+  return browser
+}
+
+test('a table without the .delta suffix can be loaded from the S3 browser', async ({ page }) => {
+  const browser = await browse(page, 's3://lake/raw/')
+  await browser.getByRole('button', { name: /^△ ?customers$/ }).click()
+  await expectSelected(page, 0)
+  await expect(page.getByTestId('metric-total-rows')).toContainText('3')
+})
+
+test('browsing into a table offers to load it', async ({ page }) => {
+  const browser = await browse(page, CUSTOMERS)
+  await expect(browser.getByRole('button', { name: /_delta_log/ })).toHaveCount(0)
+  await expect(browser).not.toContainText('no tables found here')
+  await browser.getByRole('button', { name: /load this table$/ }).click()
+  await expectSelected(page, 0)
+  await expect(page.getByLabel('Table path')).toHaveValue(`${CUSTOMERS}/`)
+})
+
+test('the S3 browser says when the list is incomplete', async ({ page }) => {
+  await page.route('**/api/browse?**', async route => {
+    const response = await route.fetch()
+    await route.fulfill({ response, json: { ...await response.json(), tables: [], dirs: [], truncated: true } })
+  })
+  const browser = await browse(page, 's3://lake/raw/')
+  await expect(browser.getByTestId('browse-truncated')).toContainText('Enter a more specific prefix')
+  await expect(browser).not.toContainText('no tables found here')
 })
 
 test('selecting a commit shows its details', async ({ page }) => {
