@@ -1,10 +1,8 @@
-"""The sample Delta tables, shared by the backend tests and the local Compose setup.
-
-Development only: this package needs the dev dependencies and is not part of the production image.
-"""
+"""The sample Delta tables, shared by `lakescope demo`, the backend tests and the local Compose setup."""
+import shutil
 from pathlib import Path
 
-import pyarrow as pa
+from arro3.core import Array, DataType, Table
 from deltalake import DeltaTable, Field, Schema, write_deltalake
 from deltalake.schema import ArrayType, MapType, PrimitiveType, StructType
 
@@ -14,12 +12,21 @@ BROKEN_KEY = "team/broken.delta"
 CUSTOMERS_KEY = "raw/customers"  # no .delta suffix, which is only a convention
 NO_VACUUM_BROKEN_KEY = "test/no-vacuum-broken.delta"
 TYPES_KEY = "test/types.delta"
+KEYS = (ORDERS_KEY, BROKEN_KEY, CUSTOMERS_KEY, NO_VACUUM_BROKEN_KEY, TYPES_KEY)
+
+
+def _table(**columns: list) -> Table:
+    # arro3 rather than pyarrow, because it is already a dependency of deltalake and much smaller
+    return Table.from_pydict({
+        name: Array(values, DataType.int64() if isinstance(values[0], int) else DataType.string())
+        for name, values in columns.items()
+    })
 
 
 def _append_orders(table: Path, i: int) -> None:
     write_deltalake(
         str(table),
-        pa.table({"id": [i, i + 100], "day": ["mon", "tue"]}),
+        _table(id=[i, i + 100], day=["mon", "tue"]),
         mode="append",
         partition_by=["day"],
         name="orders",
@@ -42,7 +49,7 @@ def build_orders(table: Path) -> None:
 
 def build_customers(table: Path) -> None:
     """Write the customers table to a local folder: one commit with 3 rows."""
-    write_deltalake(str(table), pa.table({"id": [1, 2, 3], "name": ["Ada", "Grace", "Edsger"]}), name="customers")
+    write_deltalake(str(table), _table(id=[1, 2, 3], name=["Ada", "Grace", "Edsger"]), name="customers")
 
 
 def build_types(table: Path) -> None:
@@ -92,19 +99,22 @@ def upload(s3, table: Path, bucket: str, key: str) -> None:
             s3.upload_file(str(f), bucket, f"{key}/{f.relative_to(table).as_posix()}")
 
 
+def build_all(root: Path) -> None:
+    """Write every sample table to its key under a local folder."""
+    build_orders(root / ORDERS_KEY)
+    shutil.copytree(root / ORDERS_KEY, root / BROKEN_KEY)
+    break_checkpoint(root / BROKEN_KEY)
+    build_customers(root / CUSTOMERS_KEY)
+    # The same table with an unreadable checkpoint: the JSON log is read, and it has no VACUUM
+    shutil.copytree(root / CUSTOMERS_KEY, root / NO_VACUUM_BROKEN_KEY)
+    DeltaTable(str(root / NO_VACUUM_BROKEN_KEY)).create_checkpoint()
+    break_checkpoint(root / NO_VACUUM_BROKEN_KEY)
+    build_types(root / TYPES_KEY)
+
+
 def seed(s3, workdir: Path) -> None:
     """Create the bucket and the tables. Safe to repeat: existing sample tables are replaced."""
     s3.create_bucket(Bucket=BUCKET)
-    table = workdir / "orders.delta"
-    build_orders(table)
-    upload(s3, table, BUCKET, ORDERS_KEY)
-    break_checkpoint(table)
-    upload(s3, table, BUCKET, BROKEN_KEY)
-    build_customers(workdir / "customers")
-    upload(s3, workdir / "customers", BUCKET, CUSTOMERS_KEY)
-    # The same table with an unreadable checkpoint: the JSON log is read, and it has no VACUUM
-    DeltaTable(str(workdir / "customers")).create_checkpoint()
-    break_checkpoint(workdir / "customers")
-    upload(s3, workdir / "customers", BUCKET, NO_VACUUM_BROKEN_KEY)
-    build_types(workdir / "types.delta")
-    upload(s3, workdir / "types.delta", BUCKET, TYPES_KEY)
+    build_all(workdir)
+    for key in KEYS:
+        upload(s3, workdir / key, BUCKET, key)

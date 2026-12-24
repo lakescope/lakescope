@@ -1,13 +1,44 @@
 [project]
 name = "lakescope"
-version = "0.1.1"
-requires-python = ">=3.12,<3.13"
+version = "0.2.0"
+description = "See what happened to a Delta Lake table: history, schema, files and health, read from its transaction log"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+keywords = ["delta-lake", "delta", "lakehouse", "data-engineering", "s3"]
+classifiers = [
+    "Environment :: Web Environment",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Topic :: Database",
+]
+requires-python = ">=3.12"
 dependencies = [
+    "arro3-core>=0.5", # also required by deltalake; used directly for the sample tables
     "boto3>=1.43.9",
     "deltalake>=1.5.1",
     "fastapi>=0.136.1",
     "uvicorn[standard]>=0.30.1",
 ]
+
+[project.scripts]
+lakescope = "lakescope.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/lakescope/lakescope"
+Issues = "https://github.com/lakescope/lakescope/issues"
+Releases = "https://github.com/lakescope/lakescope/releases"
+
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+# The built UI is not in git, so it has to be named. scripts/build-package.sh puts it there.
+[tool.hatch.build]
+artifacts = ["lakescope/static/**"]
+
+[tool.hatch.build.targets.sdist]
+include = ["lakescope"]
 
 [dependency-groups]
 dev = [
@@ -18,9 +49,5 @@ dev = [
     "pytest>=8.0",
 ]
 
-[tool.uv]
-package = false
-
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["."]

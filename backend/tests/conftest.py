@@ -4,7 +4,7 @@ import boto3
 import pytest
 from moto.server import ThreadedMotoServer
 
-from sample_data.tables import BROKEN_KEY, BUCKET, ORDERS_KEY, seed
+from lakescope.sample_data.tables import BROKEN_KEY, BUCKET, ORDERS_KEY, seed
 
 TABLE = f"s3://{BUCKET}/{ORDERS_KEY}"
 BROKEN_CHECKPOINT_TABLE = f"s3://{BUCKET}/{BROKEN_KEY}"
@@ -37,6 +37,6 @@ def s3(tmp_path_factory):
 def client(s3):
     from fastapi.testclient import TestClient
 
-    from src.main import app
+    from lakescope.main import app
 
     return TestClient(app, base_url="http://localhost")

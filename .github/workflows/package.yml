@@ -1,0 +1,102 @@
+# Builds the lakescope package and tests the built wheel. Used by tests.yml and release.yml.
+name: Package
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          version: "0.14.0" # Same as backend/Dockerfile
+          enable-cache: false # A release must not use files that another run has cached
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version: 20 # Same as frontend/Dockerfile
+          package-manager-cache: false
+      - run: scripts/build-package.sh
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: package
+          path: backend/dist/lakescope-*
+          if-no-files-found: error
+          retention-days: 7
+
+  install:
+    name: Install (${{ matrix.os }}, Python ${{ matrix.python }})
+    needs: build
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-2025]
+        python: ["3.12", "3.14"]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          version: "0.14.0"
+          enable-cache: false
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: package
+          path: dist
+      # As a user does, but with the wheel instead of the name on PyPI
+      - name: Check that the UI and the API respond
+        run: uv run --no-project --python ${{ matrix.python }} scripts/smoke_test.py uvx --python ${{ matrix.python }} --from "$(ls dist/*.whl)" lakescope
+
+  ui:
+    name: UI of the installed package
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: e2e
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          version: "0.14.0"
+          enable-cache: false
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version: 20
+          package-manager-cache: false
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: package
+          path: e2e/dist
+      - run: npm ci
+      - run: npx playwright install --with-deps chromium
+      - name: Install the package
+        run: |
+          uv venv --python 3.12 "$RUNNER_TEMP/lakescope"
+          uv pip install --python "$RUNNER_TEMP/lakescope" dist/*.whl
+      - run: LAKESCOPE="$RUNNER_TEMP/lakescope/bin/lakescope" npx playwright test -c playwright.local.config.js
+      - name: Upload screenshots and traces
+        if: failure()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: package-ui-artifacts
+          path: e2e/artifacts/
+          if-no-files-found: ignore
+          retention-days: 7

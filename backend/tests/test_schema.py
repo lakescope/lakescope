@@ -3,10 +3,10 @@ import json
 
 import pytest
 from conftest import BUCKET
-from sample_data.tables import TYPES_KEY, break_checkpoint, build_types, upload
-
 from deltalake import DeltaTable
-from src.delta_reader import _format_type
+
+from lakescope.sample_data.tables import TYPES_KEY, break_checkpoint, build_types, upload
+from lakescope.delta_reader import _format_type
 
 
 def _field(name, type_, nullable=True):

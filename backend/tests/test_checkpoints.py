@@ -5,10 +5,10 @@ import pytest
 from botocore.exceptions import ClientError
 from conftest import BROKEN_CHECKPOINT_TABLE, BUCKET, TABLE
 from deltalake import DeltaTable
-from sample_data.tables import break_checkpoint, upload
+from lakescope.sample_data.tables import break_checkpoint, upload
 
-from src import delta_reader
-from src.delta_reader import DeltaReader
+from lakescope import delta_reader
+from lakescope.delta_reader import DeltaReader
 
 UUID = "3a0d65cd-4056-49b8-937b-95f9e3ee90e5"
 

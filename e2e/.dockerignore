@@ -2,3 +2,5 @@ node_modules/
 artifacts/
 .dockerignore
 Dockerfile
+local/
+playwright.local.config.js

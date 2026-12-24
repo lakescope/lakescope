@@ -6,8 +6,8 @@ import pytest
 from botocore.config import Config
 from conftest import BROKEN_CHECKPOINT_TABLE, TABLE
 
-from src import delta_reader, main
-from src.delta_reader import DeltaReader
+from lakescope import delta_reader, main
+from lakescope.delta_reader import DeltaReader
 
 ENDPOINTS = ["info", "history", "schema", "files", "health", "browse"]
 

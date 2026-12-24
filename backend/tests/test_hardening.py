@@ -2,8 +2,8 @@
 import pytest
 from conftest import BROKEN_CHECKPOINT_TABLE, BUCKET, TABLE
 
-from src import delta_reader, main
-from src.delta_reader import CommitTooLarge, DeltaReader
+from lakescope import delta_reader, main
+from lakescope.delta_reader import CommitTooLarge, DeltaReader
 
 TABLE_ENDPOINTS = ["info", "history", "schema", "files", "health"]
 

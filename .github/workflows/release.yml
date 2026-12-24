@@ -1,0 +1,52 @@
+# Publishes the lakescope package to PyPI when a GitHub release is published.
+# PyPI trusts this workflow directly (trusted publishing), so there is no token to store.
+# The one-time setup is described in "Releasing" in the README.
+name: Release
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Check the version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: The tag must be the version in pyproject.toml
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("backend/pyproject.toml", "rb"))["project"]["version"])')
+          if [ "$TAG" != "$version" ]; then
+            echo "::error::The release tag is $TAG, but backend/pyproject.toml has version $version"
+            exit 1
+          fi
+
+  package:
+    name: Package
+    needs: check
+    uses: ./.github/workflows/package.yml
+
+  publish:
+    name: Publish to PyPI
+    needs: package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment:
+      name: pypi
+      url: https://pypi.org/project/lakescope/
+    permissions:
+      id-token: write # Lets PyPI verify that the upload comes from this workflow
+    steps:
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: package
+          path: dist
+      - uses: pypa/gh-action-pypi-publish@v1.14.3

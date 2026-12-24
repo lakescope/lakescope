@@ -1,13 +1,24 @@
 import os
 import logging
+import mimetypes
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import Annotated, Callable, TypeVar
+from pathlib import Path
+from typing import Annotated, Callable, Optional, TypeVar
 import boto3
 from botocore.config import Config as BotoConfig
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
-from src.delta_reader import S3_CLIENT_CONFIG, CommitTooLarge, DeltaReader, is_s3_unreachable
-from src.s3_paths import (
+from fastapi.staticfiles import StaticFiles
+from lakescope import __version__, local_paths
+from lakescope.delta_reader import (
+    S3_CLIENT_CONFIG,
+    CommitTooLarge,
+    DeltaReader,
+    NoCredentials,
+    is_s3_unreachable,
+)
+from lakescope.local_paths import NotADeltaTable, PathNotAllowed
+from lakescope.s3_paths import (
     BucketNotAllowed,
     InvalidPath,
     parse_allowed_buckets,
@@ -26,6 +37,13 @@ ALLOWED_BUCKETS = parse_allowed_buckets(os.getenv("ALLOWED_BUCKETS"))
 ALLOWED_HOSTS = ["localhost", "127.0.0.1"] + [
     h.strip() for h in os.getenv("ALLOWED_HOSTS", "").split(",") if h.strip()
 ]
+
+# The only local folder that requests may read, with symlinks resolved. None means S3 only.
+# There is no environment variable for it on purpose: only the command line (cli.py) sets it.
+LOCAL_ROOT: Optional[Path] = None
+
+# The built UI. Part of the published package; in Docker, nginx serves the UI instead.
+UI_DIR = Path(__file__).parent / "static"
 
 # Limits on the work one browse request can cause
 MAX_BROWSE_FOLDERS = 1000   # folders returned; each one costs an S3 request to see if it is a table
@@ -47,6 +65,8 @@ def make_reader(path: str) -> DeltaReader:
     resolved = path or DEFAULT_TABLE_PATH
     if not resolved:
         raise InvalidPath("No table path provided — pass ?path=s3://... or set DELTA_TABLE_PATH")
+    if LOCAL_ROOT is not None and local_paths.is_local(resolved):
+        return DeltaReader(local_paths.validate_local_table(resolved, LOCAL_ROOT), None, None)
     return DeltaReader(validate_table_uri(resolved, ALLOWED_BUCKETS), AWS_PROFILE, AWS_REGION)
 
 
@@ -54,11 +74,11 @@ def _respond(action: str, fn: Callable[[], T]) -> T:
     """Run fn, turning failures into responses that carry no internal details."""
     try:
         return fn()
-    except InvalidPath as e:
+    except (InvalidPath, NotADeltaTable) as e:
         raise HTTPException(status_code=400, detail=str(e))
-    except BucketNotAllowed as e:
+    except (BucketNotAllowed, PathNotAllowed) as e:
         raise HTTPException(status_code=403, detail=str(e))
-    except CommitTooLarge as e:
+    except (CommitTooLarge, NoCredentials) as e:
         raise HTTPException(status_code=500, detail=str(e))
     except BaseException as e:
         # Panics in delta-rs derive from BaseException and have no importable class
@@ -70,7 +90,7 @@ def _respond(action: str, fn: Callable[[], T]) -> T:
     raise HTTPException(status_code=500, detail=f"{action} failed. See the backend log for details.")
 
 
-app = FastAPI(title="LakeScope API", version="0.1.1")
+app = FastAPI(title="LakeScope API", version=__version__)
 
 # No CORS middleware: the UI reaches the API through a same-origin proxy
 app.add_middleware(TrustedHostMiddleware, allowed_hosts=ALLOWED_HOSTS, www_redirect=False)
@@ -110,7 +130,16 @@ def table_health(path: TablePath = ""):
 
 @app.get("/api/browse")
 def browse(prefix: TablePath = ""):
+    if LOCAL_ROOT is not None and (not prefix or local_paths.is_local(prefix)):
+        root = LOCAL_ROOT
+        return _respond("Browsing", lambda: local_paths.browse(prefix, root, MAX_BROWSE_FOLDERS))
     return _respond("Browsing", lambda: _browse(prefix))
+
+
+# Last, so that it only gets the requests no route above handles
+if (UI_DIR / "index.html").is_file():
+    mimetypes.add_type("text/javascript", ".js")  # the Windows registry can say text/plain
+    app.mount("/", StaticFiles(directory=UI_DIR, html=True), name="ui")
 
 
 def _is_table(s3, bucket: str, folder: str) -> bool:
