@@ -53,6 +53,7 @@ test('entering a path shows the table', async ({ page }) => {
   await expect(page.getByTestId('file-sizes')).toContainText('< 1 MB100%')
 
   await expect(page.getByTestId('health-current-version')).toContainText(`v${LATEST}`)
+  await expect(page.getByTestId('health-last-checkpoint')).toContainText('v121 version ago')
   await expect(page.getByTestId('health-last-vacuum')).toContainText('v12')
   await expect(page.getByTestId('health-last-optimize')).toContainText('v10')
 
@@ -199,6 +200,7 @@ test('a table with an unreadable checkpoint is usable without file statistics', 
   await expectSelected(page, LATEST)
   await expect(page.getByTestId('metric-total-rows')).toContainText('—')
   await expect(page.getByTestId('path-bar')).not.toContainText('files')
+  await expect(page.getByTestId('health-last-checkpoint')).toContainText('v121 version ago')
   await expect(page.getByTestId('health-last-optimize')).toContainText('v10')
   await expect(page.getByTestId('schema')).toContainText('long')
   await expect(page.getByTestId('error')).toHaveCount(0)
@@ -207,6 +209,28 @@ test('a table with an unreadable checkpoint is usable without file statistics', 
   await rows(page).filter({ hasText: 'OPTIMIZE' }).click()
   await expectSelected(page, 10)
 })
+
+for (const [name, checkpoint, metric, status] of [
+  ['within the interval', [50, 5, 5, true], 'v505 versions ago', '✓ checkpoints healthy'],
+  ['past the interval', [50, 6, 5, true], 'v506 versions ago', '⚑ checkpoint lag'],
+  ['missing in a new table', [null, 57, 100, true], 'none57 commits', '✓ no checkpoint due yet'],
+  ['missing for too long', [null, 101, 100, true], 'none101 commits', '⚑ checkpoint lag'],
+  ['unknown', [null, null, 100, false], 'unknown', '⚑ checkpoint unknown'],
+]) {
+  test(`the health panel shows a checkpoint that is ${name}`, async ({ page }) => {
+    const [last_checkpoint_version, versions_since_checkpoint, checkpoint_interval, checkpoint_known] = checkpoint
+    await page.route('**/api/health?**', async route => {
+      const response = await route.fetch()
+      await route.fulfill({ response, json: {
+        ...await response.json(),
+        last_checkpoint_version, versions_since_checkpoint, checkpoint_interval, checkpoint_known,
+      } })
+    })
+    await loadOrders(page)
+    await expect(page.getByTestId('health-last-checkpoint')).toContainText(metric)
+    await expect(page.getByText(status)).toBeVisible()
+  })
+}
 
 test('a missing table shows an error', async ({ page }) => {
   await load(page, MISSING)

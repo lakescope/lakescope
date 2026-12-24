@@ -1,6 +1,7 @@
 import json
 import boto3
 import os
+import re
 from botocore.config import Config as BotoConfig
 from botocore.exceptions import ConnectionError as BotoConnectionError
 from botocore.exceptions import ConnectTimeoutError, HTTPClientError, ReadTimeoutError
@@ -15,6 +16,20 @@ log = logging.getLogger("delta_reader")
 MAX_HEALTH_COMMITS = 1000               # newest commits searched for vacuum/optimize/schema changes
 MAX_LOG_OBJECTS = 20_000                # objects listed under _delta_log/
 MAX_LOG_FILE_BYTES = 64 * 1024 * 1024   # size of one JSON commit file read by the fallback
+MAX_POINTER_BYTES = 1024 * 1024         # size of _last_checkpoint, normally well under 1 KB
+
+# Commits between checkpoints when a table does not set delta.checkpointInterval. Writers differ:
+# delta-rs uses 100 and Spark 10, so the higher value avoids false warnings.
+DEFAULT_CHECKPOINT_INTERVAL = 100
+
+# Checkpoint files in _delta_log/: <version>.checkpoint.parquet, one part of a multi-part
+# checkpoint (<version>.checkpoint.<part>.<parts>.parquet), or V2 (<version>.checkpoint.<uuid>.json|parquet)
+CHECKPOINT_FILE = re.compile(
+    r"(?P<version>[0-9]{20})\.checkpoint\."
+    r"(?:parquet"
+    r"|(?P<part>[0-9]{10})\.(?P<parts>[0-9]{10})\.parquet"
+    r"|[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}\.(?:json|parquet))"
+)
 
 # Limits on waiting for S3, so an endpoint that accepts connections but never answers fails quickly.
 # botocore's defaults add up to about 5 minutes, delta-rs's to about 3.
@@ -146,6 +161,12 @@ def _commit_metrics(commit: dict) -> dict:
     }
 
 
+def _checkpoint_interval(configuration: Optional[dict]) -> int:
+    """The table's own checkpoint interval, or the default if it is not set or not valid."""
+    interval = _safe_int(configuration or {}, "delta.checkpointInterval")
+    return interval if interval is not None and interval > 0 else DEFAULT_CHECKPOINT_INTERVAL
+
+
 def _iso_utc(epoch_ms: Optional[int]) -> Optional[str]:
     """delta-rs reports modification times as epoch milliseconds; the API returns ISO 8601 (UTC)."""
     if epoch_ms is None:
@@ -164,7 +185,7 @@ class DeltaReader:
         # Derive S3 prefixes
         without_scheme = self.path.replace("s3://", "")
         key_part = without_scheme.split("/", 1)[1] if "/" in without_scheme else ""
-        self._log_prefix = key_part.rstrip("/") + "/_delta_log/"
+        self._log_prefix = f"{key_part}/_delta_log/".lstrip("/")  # a table can be at the bucket root
 
     # -------------------------------------------------------------------------
     # delta-rs helpers (fast path for small/medium tables)
@@ -221,16 +242,92 @@ class DeltaReader:
             return []
 
     def _get_checkpoint_version(self, s3) -> Optional[int]:
+        """The version in _last_checkpoint, or None if it is missing or not valid.
+
+        This is only a hint: the file can be out of date.
+        """
         try:
             body = s3.get_object(
                 Bucket=self.bucket,
                 Key=f"{self._log_prefix}_last_checkpoint",
-            )["Body"].read()
-            return json.loads(body).get("version")
+            )["Body"].read(MAX_POINTER_BYTES)
+            version = json.loads(body).get("version")
         except Exception as e:
             if is_s3_unreachable(e):
                 raise
             return None
+        # type() rather than isinstance(), because True is an int. Longer numbers do not fit a file name
+        return version if type(version) is int and 0 <= version < 10**20 else None
+
+    def _list_checkpoints(self, s3, first: int, last: int, max_objects: int) -> tuple[list[int], int, bool]:
+        """Find complete checkpoints from version first to last.
+
+        Returns their versions, the number of objects listed, and whether max_objects cut the listing short.
+        """
+        complete: set[int] = set()
+        parts_found: dict[tuple[int, int], set[int]] = {}
+        listed = 0
+        # StartAfter is exclusive; the bare version sorts before all files of that version
+        for page in s3.get_paginator("list_objects_v2").paginate(
+            Bucket=self.bucket, Prefix=self._log_prefix, StartAfter=f"{self._log_prefix}{first:020d}",
+        ):
+            for obj in page.get("Contents", []):
+                fname = obj["Key"][len(self._log_prefix):]
+                # Keys are sorted: next come later versions, then _last_checkpoint and _sidecars/
+                if fname[:20] > f"{last:020d}":
+                    return sorted(complete), listed, False
+                if listed >= max_objects:
+                    return sorted(complete), listed, True
+                listed += 1
+                match = CHECKPOINT_FILE.fullmatch(fname)
+                if not match:
+                    continue
+                version = int(match["version"])
+                if match["parts"] is None:
+                    complete.add(version)
+                    continue
+                part, parts = int(match["part"]), int(match["parts"])
+                if 1 <= part <= parts:
+                    found = parts_found.setdefault((version, parts), set())
+                    found.add(part)
+                    if len(found) == parts:
+                        complete.add(version)
+        return sorted(complete), listed, False
+
+    def _find_last_checkpoint(self, s3, current_version: int) -> tuple[Optional[int], bool]:
+        """Return the last checkpoint's version (None if there is none) and whether that is certain."""
+        pointer = self._get_checkpoint_version(s3)
+        first = pointer if pointer is not None and pointer <= current_version else 0
+        found, listed, truncated = self._list_checkpoints(s3, first, current_version, MAX_LOG_OBJECTS)
+        if not found and not truncated and first > 0:
+            # The checkpoint that _last_checkpoint names is gone, so look for an older one
+            found, _, truncated = self._list_checkpoints(s3, 0, first - 1, MAX_LOG_OBJECTS - listed)
+        if truncated:
+            return None, False  # there may be a newer checkpoint than those found
+        return (found[-1] if found else None), True
+
+    def _checkpoint_health(self, s3, current_version: int, configuration: Optional[dict]) -> dict:
+        """The checkpoint fields of the health API."""
+        try:
+            last, known = self._find_last_checkpoint(s3, current_version)
+        except Exception as e:
+            if is_s3_unreachable(e):
+                raise
+            # Such as a refused listing, which does not mean that there is no checkpoint
+            log.warning("Could not look for checkpoints: %s", e)
+            last, known = None, False
+        if not known:
+            since = None
+        elif last is None:
+            since = current_version + 1  # every commit, as versions start at 0
+        else:
+            since = current_version - last
+        return {
+            "last_checkpoint_version": last,
+            "versions_since_checkpoint": since,
+            "checkpoint_interval": _checkpoint_interval(configuration),
+            "checkpoint_known": known,
+        }
 
     def _list_log_versions(self, s3, from_version: int, max_results: int = 500) -> list[int]:
         """List _delta_log/*.json version numbers at or after from_version."""
@@ -259,7 +356,7 @@ class DeltaReader:
         cp = self._get_checkpoint_version(s3)
         # List log files from near the checkpoint to find the latest commit
         start = max(0, (cp or 0))
-        versions = self._list_log_versions(s3, from_version=start, max_results=2000)
+        versions = self._list_log_versions(s3, from_version=start, max_results=MAX_LOG_OBJECTS)
         if versions:
             return versions[-1]
         if cp is not None:
@@ -497,6 +594,7 @@ class DeltaReader:
             dt = self._load()
             version = dt.version()
             history = dt.history(limit=MAX_HEALTH_COMMITS)
+            configuration = dt.metadata().configuration
         except Exception as e:
             if not _is_checkpoint_error(e):
                 raise
@@ -517,11 +615,9 @@ class DeltaReader:
             if last_vacuum and last_optimize and last_schema_change:
                 break
 
-        last_checkpoint = (version // 10) * 10
         return {
             "current_version": version,
-            "last_checkpoint_version": last_checkpoint,
-            "versions_since_checkpoint": version - last_checkpoint,
+            **self._checkpoint_health(self._s3(), version, configuration),
             "commits_searched": MAX_HEALTH_COMMITS,
             "commits_skipped": 0,
             "last_vacuum": _fmt_health_entry(last_vacuum),
@@ -532,7 +628,6 @@ class DeltaReader:
     def _get_health_from_s3(self) -> dict:
         s3 = self._s3()
         current_version = self._current_version_from_s3(s3)
-        cp_version = self._get_checkpoint_version(s3) or (current_version // 10) * 10
 
         # Search only the newest commits; each one costs an S3 request
         versions = self._list_log_versions(
@@ -543,6 +638,7 @@ class DeltaReader:
         last_vacuum = None
         last_optimize = None
         last_schema_change = None
+        metadata = None
         commits_skipped = 0
 
         for v in reversed(versions):
@@ -551,6 +647,8 @@ class DeltaReader:
             except CommitTooLarge:
                 commits_skipped += 1
                 continue
+            if metadata is None:
+                metadata = next((a["metaData"] for a in actions if "metaData" in a), None)
             ci = next((a.get("commitInfo") for a in actions if "commitInfo" in a), None)
             if not ci:
                 continue
@@ -570,11 +668,16 @@ class DeltaReader:
             if last_vacuum and last_optimize and last_schema_change:
                 break
 
-        last_checkpoint = (current_version // 10) * 10
+        if metadata is None and 0 not in versions:
+            # Not changed by the commits searched, so use the metadata the table was created with
+            try:
+                metadata = next((a["metaData"] for a in self._read_log_json(s3, 0) if "metaData" in a), None)
+            except CommitTooLarge:
+                pass  # only the checkpoint interval is needed, and that has a default
+
         return {
             "current_version": current_version,
-            "last_checkpoint_version": last_checkpoint,
-            "versions_since_checkpoint": current_version - last_checkpoint,
+            **self._checkpoint_health(s3, current_version, (metadata or {}).get("configuration")),
             "commits_searched": MAX_HEALTH_COMMITS,
             "commits_skipped": commits_skipped,
             "last_vacuum": _fmt_health_entry(last_vacuum),

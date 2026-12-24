@@ -184,6 +184,19 @@ Open **http://localhost:5173**
 
 For tables with very large checkpoint parquet files (tens of millions of active files), `deltalake` may fail to load the table due to an S3 byte-range response decoding issue. LakeScope automatically falls back to reading `_delta_log/*.json` files directly via boto3 — history, schema, and health remain fully functional. File-count and size statistics are unavailable in fallback mode, and commit files larger than 64 MiB are not read: history lists them as `NOT READ`, health reports how many it skipped (`commits_skipped`), and info and schema return an error if such a commit might hold newer metadata.
 
+## Checkpoint health
+
+The health panel and `/api/health` report the newest complete checkpoint found in `_delta_log/`, whichever kind it is (single-file, multi-part or V2).
+
+| Field | Meaning |
+|---|---|
+| `last_checkpoint_version` | Version of the last checkpoint, or `null` if there is none or it is unknown |
+| `versions_since_checkpoint` | Commits since that checkpoint, or all commits if there is none. `null` if unknown |
+| `checkpoint_interval` | The table's `delta.checkpointInterval`, or 100 if it is not set |
+| `checkpoint_known` | `false` if the checkpoint could not be determined: the log listing was refused, or stopped at its limit of 20,000 files |
+
+The panel warns about checkpoint lag when more commits than `checkpoint_interval` have passed. The default of 100 is the one delta-rs uses. Spark normally writes a checkpoint every 10 commits, so for Spark tables that do not set the property the warning comes late; the panel always shows the actual number.
+
 ## Extending
 
 The reader lives in `backend/src/delta_reader.py`. Swap `DeltaTable` for a different table format (e.g. `pyiceberg.table.Table`) and expose the same API surface to add Iceberg support.

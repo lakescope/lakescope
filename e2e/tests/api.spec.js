@@ -47,6 +47,9 @@ test.describe('orders', () => {
     expect(health.current_version).toBe(LATEST)
     expect(health.last_vacuum.version).toBe(12)
     expect(health.last_optimize.version).toBe(10)
+    expect(health).toMatchObject({
+      last_checkpoint_version: 12, versions_since_checkpoint: 1, checkpoint_interval: 100, checkpoint_known: true,
+    })
   })
 })
 
@@ -79,6 +82,9 @@ test.describe('broken: checkpoint unreadable, so the JSON log is read', () => {
     expect(health.current_version).toBe(LATEST)
     expect(health.last_vacuum.version).toBe(12)
     expect(health.last_optimize.version).toBe(10)
+    expect(health).toMatchObject({
+      last_checkpoint_version: 12, versions_since_checkpoint: 1, checkpoint_interval: 100, checkpoint_known: true,
+    })
   })
 })
 

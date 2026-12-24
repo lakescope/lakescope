@@ -111,7 +111,7 @@ def test_health_fallback_reads_only_the_newest_commits(client, monkeypatch):
     monkeypatch.setattr(delta_reader, "MAX_HEALTH_COMMITS", 2)
     res = client.get("/api/health", params={"path": BROKEN_CHECKPOINT_TABLE})
     assert res.status_code == 200
-    assert read == [13, 12]
+    assert read == [13, 12, 0]  # commit 0 only for the table's checkpoint interval
     assert res.json()["commits_searched"] == 2
 
 
