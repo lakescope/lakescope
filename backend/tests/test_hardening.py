@@ -3,7 +3,7 @@ import pytest
 from conftest import BROKEN_CHECKPOINT_TABLE, BUCKET, TABLE
 
 from lakescope import delta_reader, main
-from lakescope.delta_reader import CommitTooLarge, DeltaReader
+from lakescope.delta_reader import CommitTooLarge, DeltaReader, LogSnapshot
 
 TABLE_ENDPOINTS = ["info", "history", "schema", "files", "health"]
 
@@ -161,7 +161,7 @@ def test_oversized_commit_older_than_the_metadata_is_harmless(monkeypatch):
     monkeypatch.setattr(reader, "_get_checkpoint_version", lambda s3: None)
     monkeypatch.setattr(reader, "_list_log_versions", lambda *a, **k: [0, 1, 2])
     monkeypatch.setattr(reader, "_read_log_json", read)
-    assert reader._find_metadata_from_s3(None) == {"id": 2}
+    assert LogSnapshot(reader, RuntimeError(), version=2).metadata == {"id": 2}
 
 
 def test_history_lists_oversized_commits(client, monkeypatch):
@@ -179,6 +179,7 @@ def test_health_reports_oversized_commits(client, monkeypatch):
     params = {"path": BROKEN_CHECKPOINT_TABLE}
     assert client.get("/api/health", params=params).json()["commits_skipped"] == 0
     _mark_too_large(monkeypatch, 10)  # the OPTIMIZE commit
+    main.SNAPSHOTS.clear()
     health = client.get("/api/health", params=params).json()
     assert health["commits_skipped"] == 1
     assert health["last_optimize"] is None

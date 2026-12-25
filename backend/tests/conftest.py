@@ -40,3 +40,11 @@ def client(s3):
     from lakescope.main import app
 
     return TestClient(app, base_url="http://localhost")
+
+
+@pytest.fixture(autouse=True)
+def no_kept_tables(s3):
+    """Tests do not see tables that an earlier test loaded."""
+    from lakescope.main import SNAPSHOTS
+
+    SNAPSHOTS.clear()

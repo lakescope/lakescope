@@ -14,9 +14,21 @@ Environment variables and the limits on what LakeScope reads and answers.
 | `AWS_PROFILE` | `default` | Named profile from `~/.aws/credentials` (used when key/secret are absent) |
 | `ALLOWED_BUCKETS` | _(empty: any bucket)_ | Comma-separated bucket names that may be read or browsed |
 | `ALLOWED_HOSTS` | _(empty)_ | Comma-separated extra host names the API answers to, without ports |
+| `MAX_CACHED_TABLES` | `4` | Loaded tables to keep in memory, so that one page view loads a table once; `0` turns this off. See [Loaded tables](#loaded-tables) |
 | `AWS_REGION` | `us-east-1` | Region (auto-detected from bucket location if omitted) |
 | `AWS_ENDPOINT_URL` | _(empty: AWS)_ | S3 endpoint to use instead of AWS, such as a local emulator. Set by `docker-compose.local.yml`; `docker-compose.yml` does not pass it on |
 | `AWS_ALLOW_HTTP` | _(empty)_ | `true` allows an `http://` endpoint. Local use only. Without it, browsing works but every table request returns 500, because delta-rs refuses plain HTTP |
+
+### Loaded tables
+
+The panels of a page share one loaded copy of the table, so they show the same version and S3 is read once. LakeScope keeps the most recently used tables in memory:
+
+- **For 5 seconds**, requests get the loaded copy as it is. Pressing refresh within that time can show the same data again, without a commit that was just added.
+- **After that**, the next request looks for new commits and reads only those. The whole table is loaded again if it was replaced, if the AWS credentials changed, or if the new commits cannot be added. A table whose checkpoint cannot be read is always loaded again.
+- **After 5 minutes** without use, the copy is removed from memory.
+- **Errors** are not kept: the next page view tries again. If S3 does not answer, the loaded copy stays in memory but is not shown until LakeScope could check for new commits.
+
+A loaded table takes memory for each of its data files: about 150 MB for 100,000 files in one measurement, with statistics for 10 columns. For very large tables, lower `MAX_CACHED_TABLES`. With `0`, every panel loads the table for itself, which needs more requests, and more memory while a page loads.
 
 ### Access limits
 

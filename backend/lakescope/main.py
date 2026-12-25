@@ -18,6 +18,7 @@ from lakescope.delta_reader import (
     is_s3_unreachable,
 )
 from lakescope.local_paths import NotADeltaTable, PathNotAllowed
+from lakescope.snapshots import SnapshotStore, parse_max_tables
 from lakescope.s3_paths import (
     BucketNotAllowed,
     InvalidPath,
@@ -37,6 +38,9 @@ ALLOWED_BUCKETS = parse_allowed_buckets(os.getenv("ALLOWED_BUCKETS"))
 ALLOWED_HOSTS = ["localhost", "127.0.0.1"] + [
     h.strip() for h in os.getenv("ALLOWED_HOSTS", "").split(",") if h.strip()
 ]
+
+# Loaded tables, shared by the requests of a page view
+SNAPSHOTS = SnapshotStore(parse_max_tables(os.getenv("MAX_CACHED_TABLES")), is_temporary=is_s3_unreachable)
 
 # The only local folder that requests may read, with symlinks resolved. None means S3 only.
 # There is no environment variable for it on purpose: only the command line (cli.py) sets it.
@@ -62,12 +66,13 @@ log.info(
 
 
 def make_reader(path: str) -> DeltaReader:
+    # Validated on every request, before anything is taken from SNAPSHOTS
     resolved = path or DEFAULT_TABLE_PATH
     if not resolved:
         raise InvalidPath("No table path provided — pass ?path=s3://... or set DELTA_TABLE_PATH")
     if LOCAL_ROOT is not None and local_paths.is_local(resolved):
-        return DeltaReader(local_paths.validate_local_table(resolved, LOCAL_ROOT), None, None)
-    return DeltaReader(validate_table_uri(resolved, ALLOWED_BUCKETS), AWS_PROFILE, AWS_REGION)
+        return DeltaReader(local_paths.validate_local_table(resolved, LOCAL_ROOT), None, None, SNAPSHOTS)
+    return DeltaReader(validate_table_uri(resolved, ALLOWED_BUCKETS), AWS_PROFILE, AWS_REGION, SNAPSHOTS)
 
 
 def _respond(action: str, fn: Callable[[], T]) -> T:
