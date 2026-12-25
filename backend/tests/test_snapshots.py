@@ -306,6 +306,14 @@ def test_only_columns_in_use_are_kept(client):
     assert set(snapshot.files.column_names) <= delta_reader.FILE_COLUMNS | {"partition.day"}
 
 
+def test_a_snapshot_does_not_show_its_credentials(client, monkeypatch):
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "do-not-log")
+    client.get("/api/info", params={"path": TABLE})
+    snapshot = main.SNAPSHOTS.get(TABLE, lambda previous: previous)
+    assert snapshot.credentials["AWS_SECRET_ACCESS_KEY"] == "do-not-log"
+    assert "do-not-log" not in repr(snapshot)
+
+
 # The store on its own
 
 

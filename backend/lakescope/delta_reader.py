@@ -5,7 +5,7 @@ import re
 import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import cached_property
 from itertools import chain, islice
 from botocore.config import Config as BotoConfig
@@ -307,7 +307,7 @@ class TableSnapshot:
     # For looking for new commits later
     table: DeltaTable
     commit_tag: Optional[str]   # identifies the commit file of this version, None if unknown
-    credentials: Optional[dict]
+    credentials: Optional[dict] = field(repr=False)  # never in a log message
 
 
 class LogSnapshot:
