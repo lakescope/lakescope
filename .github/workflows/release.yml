@@ -33,6 +33,10 @@ jobs:
     name: Package
     needs: check
     uses: ./.github/workflows/package.yml
+    with:
+      # GitHub is often short of macOS runners, and a check that never starts would block the upload.
+      # tests.yml runs the macOS checks on every pull request and on main.
+      macos: false
 
   publish:
     name: Publish to PyPI
