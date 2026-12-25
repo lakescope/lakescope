@@ -1,4 +1,5 @@
 """Commit history: metrics by writer, and completeness of the JSON-log fallback."""
+import io
 import json
 
 import pyarrow as pa
@@ -226,10 +227,9 @@ def test_a_line_separator_inside_a_value_does_not_end_the_line(client, publish, 
     assert _get(client, "history", publish(tmp_path))[1]["user"] == "a\u2028b"
 
 
-def test_commit_info_is_found_in_files_of_any_size(client, tmp_path, monkeypatch):
-    """Also after other actions, across the parts in which a file is read, and past the fallback's size limit."""
+def test_commit_info_is_found_after_other_actions(client, tmp_path, monkeypatch):
+    """Also across the parts in which a file is read."""
     monkeypatch.setattr(delta_reader, "LOG_CHUNK_BYTES", 7)
-    monkeypatch.setattr(delta_reader, "MAX_LOG_FILE_BYTES", 10)
     monkeypatch.setattr(main, "LOCAL_ROOT", tmp_path.resolve())
     _write_commits(tmp_path, 0, 2)
     _replace(tmp_path, 1, TXN, TXN, {"commitInfo": {"timestamp": 1, "operation": "MERGE"}}, TXN)
@@ -242,3 +242,44 @@ def test_a_listing_that_stops_early_does_not_hide_the_newest_commits(s3, monkeyp
     monkeypatch.setattr(delta_reader, "MAX_LOG_OBJECTS", 2)
     assert [c["version"] for c in reader._read_history(13, 1000)] == list(range(13, -1, -1))
     assert [c["version"] for c in reader._read_history(13, 3)] == [13, 12, 11]
+
+
+def test_only_the_start_of_a_large_commit_is_read(client, publish, tmp_path, monkeypatch):
+    """commitInfo is used if it is there. Otherwise the commit is NOT READ, not UNKNOWN."""
+    monkeypatch.setattr(delta_reader, "MAX_LOG_FILE_BYTES", 1000)
+    monkeypatch.setattr(delta_reader, "LOG_CHUNK_BYTES", 300)
+    _write_commits(tmp_path, 0, 5)
+    DeltaTable(str(tmp_path)).create_checkpoint()
+    append = {"timestamp": 1, "operation": "MERGE", "operationParameters": {"mode": "Append"}}  # removes nothing
+    info = {"commitInfo": append}
+    _replace(tmp_path, 5, {"commitInfo": {**append, "operation": "WRITE"}})
+    big = {"txn": {"appId": "x" * 2000, "version": 1}}
+    _replace(tmp_path, 4, info, big)
+    _replace(tmp_path, 3, big, info)
+    _replace(tmp_path, 2, TXN, big)
+    path = publish(tmp_path)
+
+    commits = _get(client, "history", path)
+    assert [(c["version"], c["operation"]) for c in commits] == [
+        (5, "WRITE"), (4, "MERGE"), (3, "NOT READ"), (2, "NOT READ"), (1, "WRITE"), (0, "WRITE"),
+    ]
+    assert commits[2]["parameters"] == {"note": "Commit file is too large to read"}
+    health = _get(client, "health", path)
+    assert (health["commits_skipped"], health["commits_without_info"]) == (2, 0)
+    reasons = {n["id"]: n["reason"] for n in health["not_evaluated"]}
+    assert reasons["no_recent_vacuum"] == "The details of commit 3 could not be read."
+
+
+@pytest.mark.parametrize("extra, operation", [(0, "UNKNOWN"), (1, "NOT READ")])
+def test_the_size_limit_of_a_commit(client, tmp_path, monkeypatch, extra, operation):
+    _write_commits(tmp_path, 0, 1)
+    _replace(tmp_path, 1, TXN)
+    size = (tmp_path / "_delta_log" / f"{1:020d}.json").stat().st_size
+    monkeypatch.setattr(delta_reader, "MAX_LOG_FILE_BYTES", size - extra)
+    monkeypatch.setattr(main, "LOCAL_ROOT", tmp_path.resolve())
+    assert _get(client, "history", tmp_path.resolve().as_posix())[0]["operation"] == operation
+
+
+@pytest.mark.parametrize("limit, lines", [(4, [b"ab"]), (6, [b"ab", b"cd"]), (7, [b"ab", b"cd", b"e"])])
+def test_a_line_cut_by_the_limit_is_left_out(limit, lines):
+    assert list(delta_reader._lines(io.BytesIO(b"ab\ncd\ne"), limit + 1 if limit == 7 else limit)) == lines

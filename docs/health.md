@@ -50,4 +50,6 @@ Before turning the setting on, make sure that all writers to the table can safel
 
 ## Large tables
 
-For tables with very large checkpoint parquet files (tens of millions of active files), `deltalake` may fail to load the table due to an S3 byte-range response decoding issue. LakeScope automatically falls back to reading `_delta_log/*.json` files directly via boto3 — history, schema, and health keep working. File-count and size statistics are unavailable in fallback mode, and so are the [health rules](#health-findings) that need them, and commit files larger than 64 MiB are not read: history lists them as `NOT READ`, health reports how many it skipped (`commits_skipped`), and info and schema return an error if such a commit might hold newer metadata.
+For tables with very large checkpoint parquet files (tens of millions of active files), `deltalake` may fail to load the table due to an S3 byte-range response decoding issue. LakeScope automatically falls back to reading `_delta_log/*.json` files directly via boto3 — history, schema, and health keep working. File-count and size statistics are unavailable in fallback mode, and so are the [health rules](#health-findings) that need them.
+
+At most 64 MiB of a commit file is read. If that is not enough to find out what the commit did, history lists it as `NOT READ` and health counts it in `commits_skipped`. In fallback mode, larger files are not read at all, and info and schema return an error if such a commit might hold newer metadata.

@@ -27,7 +27,7 @@ log = logging.getLogger("delta_reader")
 MAX_HISTORY_COMMITS = 1000              # newest commits kept with a loaded table
 MAX_HEALTH_COMMITS = 1000               # newest commits searched for vacuum/optimize/schema changes
 MAX_LOG_OBJECTS = 20_000                # objects listed under _delta_log/
-MAX_LOG_FILE_BYTES = 64 * 1024 * 1024   # size of one JSON commit file read by the fallback
+MAX_LOG_FILE_BYTES = 64 * 1024 * 1024   # how much of one JSON commit file is read
 MAX_POINTER_BYTES = 1024 * 1024         # size of _last_checkpoint, normally well under 1 KB
 
 HISTORY_READS = 32                      # commits read at the same time
@@ -283,13 +283,23 @@ def _total_rows(actions: dict) -> Optional[int]:
 FILE_COLUMNS = {"path", "size_bytes", "modification_time", "num_records", "deletion_vector.cardinality"}
 
 
-def _lines(body: Any) -> Iterator[bytes]:
-    """The lines of a commit file, read only as far as needed."""
-    rest = b""
-    while chunk := body.read(LOG_CHUNK_BYTES):
-        *lines, rest = (rest + chunk).split(b"\n")
-        yield from lines
-    yield rest
+# Marks a history entry of a commit that is too large to read. Not text, so no commitInfo can contain it
+_TOO_LARGE = object()
+
+
+def _lines(body: Any, limit: int) -> Iterator[bytes]:
+    """The complete lines in the first limit bytes of a commit file, read only as far as needed."""
+    line: list[bytes] = []  # the parts of the current line, joined once, as it can be long
+    left = limit
+    while left > 0 and (chunk := body.read(min(LOG_CHUNK_BYTES, left))):
+        left -= len(chunk)
+        first, *others = chunk.split(b"\n")
+        line.append(first)
+        for start in others:
+            yield b"".join(line)
+            line = [start]
+    if left > 0:  # otherwise the line may go on
+        yield b"".join(line)
 
 
 def _is_panic(e: BaseException) -> bool:
@@ -513,7 +523,8 @@ class DeltaReader:
     def _read_history(self, version: int, limit: int) -> Iterator[dict]:
         """The commitInfo and version of the newest commits up to version, newest first.
 
-        A commit that has no commitInfo is returned with only its version. DeltaTable.history() is not used,
+        A commit that has no commitInfo is returned with only its version, and one that is too large to read
+        with _TOO_LARGE. DeltaTable.history() is not used,
         because it leaves such a commit out and then gives every older commit a wrong version.
         """
         s3 = self._s3(connections=HISTORY_READS)
@@ -532,26 +543,31 @@ class DeltaReader:
                     info = read.result()
                 except FileNotFoundError:
                     continue  # cleaned up, so no longer part of the history
+                except CommitTooLarge:
+                    info = {_TOO_LARGE: True}
                 yield {**info, "version": v}
 
     def _read_commit_info(self, s3, version: int) -> dict:
         """The commitInfo of a commit, or {} if it has none. Raises FileNotFoundError if there is no such commit.
 
-        Reads only as far as needed, so the size of the commit does not matter.
+        Reads only as far as needed. Raises CommitTooLarge if commitInfo is not in the first MAX_LOG_FILE_BYTES.
         """
         key = f"{self._log_prefix}{version:020d}.json"
         try:
-            body = s3.get_object(Bucket=self.bucket, Key=key)["Body"]
+            obj = s3.get_object(Bucket=self.bucket, Key=key)
         except ClientError as e:
             if e.response.get("Error", {}).get("Code") in ("NoSuchKey", "404"):
                 raise FileNotFoundError(key) from e
             raise
-        with closing(body):
-            for line in _lines(body):
+        with closing(obj["Body"]) as body:
+            for line in _lines(body, MAX_LOG_FILE_BYTES + 1):  # one more, to tell a file of exactly this size
                 if b'"commitInfo"' in line:
                     info = json.loads(line).get("commitInfo")
                     if isinstance(info, dict):
                         return info
+        if obj["ContentLength"] > MAX_LOG_FILE_BYTES:
+            log.warning("Commit %d has no commitInfo in its first %d bytes", version, MAX_LOG_FILE_BYTES)
+            raise CommitTooLarge(version)
         return {}
 
     def _load(self) -> tuple[dict[int, Optional[str]], DeltaTable]:
@@ -864,7 +880,10 @@ class DeltaReader:
         with self._open() as snapshot:
             if isinstance(snapshot, LogSnapshot):
                 return self._history_from_log(snapshot, limit)
-            return [_history_entry(entry) for entry in snapshot.commits.first(limit)]
+            return [
+                _unread_commit(entry["version"]) if _TOO_LARGE in entry else _history_entry(entry)
+                for entry in snapshot.commits.first(limit)
+            ]
 
     def _history_from_log(self, snapshot: LogSnapshot, limit: int) -> list[dict]:
         """Read commit history from individual .json log files."""
@@ -961,7 +980,11 @@ class DeltaReader:
         last_optimize = None
         last_schema_change = None
         commits_without_info = 0
+        commits_skipped = 0
         for entry in history:
+            if _TOO_LARGE in entry:
+                commits_skipped += 1
+                continue
             op = entry.get("operation") or ""
             if not op:
                 commits_without_info += 1
@@ -980,9 +1003,9 @@ class DeltaReader:
             "current_version": version,
             **checkpoint,
             **self._findings(version, checkpoint, configuration, metadata.partition_columns,
-                             self._partitions(snapshot), history),
+                             self._partitions(snapshot), [e for e in history if _TOO_LARGE not in e]),
             "commits_searched": MAX_HEALTH_COMMITS,
-            "commits_skipped": 0,
+            "commits_skipped": commits_skipped,
             "commits_without_info": commits_without_info,
             "last_vacuum": _fmt_health_entry(last_vacuum),
             "last_optimize": _fmt_health_entry(last_optimize),
