@@ -72,6 +72,8 @@ class TableState:
     versions_since_checkpoint: Optional[int]    # None if unknown
     checkpoint_interval: int
     has_checkpoint: bool
+    # Whether explanations may quote column names and partition values, which whoever writes the table chooses
+    quote_table: bool = True
 
 
 def group_partitions(sizes: Iterable[Optional[int]], values: Optional[Iterable[tuple]]) -> list[Partition]:
@@ -150,9 +152,10 @@ def _small_partitions(state: TableState) -> Optional[dict]:
     typical = median(p.size_bytes for p in partitions)
     if typical >= target:
         return None
+    columns = f" by {', '.join(state.partition_columns)}" if state.quote_table else ""
     return _finding(
         "warning", "Too many small partitions",
-        f"The table has {len(partitions):,} partitions by {', '.join(state.partition_columns)}. The median one "
+        f"The table has {len(partitions):,} partitions{columns}. The median one "
         f"holds {_size(typical)}, less than one file of the target size ({_size(target)}). OPTIMIZE cannot merge "
         "files across partitions, so review the partitioning: use fewer or coarser partition columns, or none.",
     )
@@ -168,9 +171,10 @@ def _uneven_partitions(state: TableState) -> Optional[dict]:
         return None
     name = "/".join(f"{column}={'null' if value is None else value}"
                     for column, value in zip(state.partition_columns, largest.values))
+    quoted = f", {name}," if state.quote_table else ""
     return _finding(
         "info", "Uneven partitions",
-        f"The largest of {len(partitions):,} partitions, {name}, holds {_size(largest.size_bytes)}. "
+        f"The largest of {len(partitions):,} partitions{quoted} holds {_size(largest.size_bytes)}. "
         f"The median one holds {_size(typical)}. Work on the largest partition can take much longer than on the others.",
     )
 

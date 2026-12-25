@@ -8,7 +8,7 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 import uvicorn
 
-from lakescope import __version__, cli, main
+from lakescope import __version__, cli, main, mcp_server
 from lakescope.sample_data.tables import build_customers
 
 
@@ -81,6 +81,29 @@ def test_a_folder_called_demo_can_be_opened(run, tmp_path, monkeypatch):
     build_customers(tmp_path / "demo")
     monkeypatch.chdir(tmp_path)
     assert run("./demo", "--no-browser")["root"] == (tmp_path / "demo").resolve()
+
+
+def test_mcp_is_a_reserved_word(run, tmp_path, monkeypatch):
+    build_customers(tmp_path / "mcp")
+    monkeypatch.chdir(tmp_path)
+    assert run("./mcp", "--no-browser")["root"] == (tmp_path / "mcp").resolve()
+    with pytest.raises(SystemExit, match="lakescope mcp TABLE"):
+        run("--no-browser", "mcp")
+    served = []
+    monkeypatch.setattr(mcp_server, "serve", lambda table, is_local: served.append((table, is_local)))
+    for args in (["./mcp"], ["mcp"], ["s3://bucket/my_table/"]):
+        monkeypatch.setattr(sys, "argv", ["lakescope", "mcp", *args])
+        cli.main()
+    folder = (tmp_path / "mcp").resolve().as_posix()
+    assert served == [(folder, True), (folder, True), ("s3://bucket/my_table", False)]
+
+
+def test_mcp_needs_a_table(monkeypatch, capsys):
+    monkeypatch.setattr(sys, "argv", ["lakescope", "mcp"])
+    with pytest.raises(SystemExit):
+        cli.main()
+    output = capsys.readouterr()
+    assert output.out == "" and "required: table" in output.err
 
 
 @pytest.mark.parametrize("path, message", [

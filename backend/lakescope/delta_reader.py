@@ -400,6 +400,7 @@ class DeltaReader:
         self.is_local = is_local(path)
         self._region = region
         self._store = store if store is not None and store.max_tables > 0 else None
+        self._pinned: Optional[TableSnapshot | LogSnapshot] = None
         if self.is_local:
             self.bucket = ""
             self._log_prefix = f"{self.path}/_delta_log/"
@@ -429,7 +430,10 @@ class DeltaReader:
     @contextmanager
     def _open(self) -> Iterator[TableSnapshot | LogSnapshot]:
         """The table's snapshot. If using it fails, the next request loads the table again."""
-        snapshot = self._take() if self._store is None else self._store.get(self.path, self._refresh)
+        if self._pinned is not None:
+            snapshot = self._pinned
+        else:
+            snapshot = self._take() if self._store is None else self._store.get(self.path, self._refresh)
         try:
             yield snapshot
         except CommitTooLarge:
@@ -440,6 +444,19 @@ class DeltaReader:
             if not (intact and is_s3_unreachable(e)):
                 self._discard(snapshot)
             raise
+
+    @contextmanager
+    def one_version(self) -> Iterator[int]:
+        """Within this block, everything this reader returns is about the same version of the table.
+
+        Only for a reader that a single thread uses.
+        """
+        with self._open() as snapshot:
+            self._pinned = snapshot
+            try:
+                yield snapshot.version
+            finally:
+                self._pinned = None
 
     def _discard(self, snapshot: TableSnapshot | LogSnapshot) -> None:
         if self._store is not None:
@@ -687,7 +704,7 @@ class DeltaReader:
 
     def _findings(
         self, version: int, checkpoint: dict, configuration: Optional[dict], partition_columns: list[str],
-        partitions: Optional[list[findings.Partition]], history: list[dict],
+        partitions: Optional[list[findings.Partition]], history: list[dict], quote_table: bool,
     ) -> dict:
         """The findings fields of the health API, from data that is already loaded."""
         return findings.evaluate(findings.TableState(
@@ -701,6 +718,7 @@ class DeltaReader:
             versions_since_checkpoint=checkpoint["versions_since_checkpoint"],
             checkpoint_interval=checkpoint["checkpoint_interval"],
             has_checkpoint=checkpoint["last_checkpoint_version"] is not None,
+            quote_table=quote_table,
         ))
 
     def _list_log_versions(self, s3, from_version: int, max_results: int = 500) -> list[int]:
@@ -916,10 +934,11 @@ class DeltaReader:
         log.info("get_files: %d total files, returning %d sample", len(paths), len(files_sample))
         return {"files": files_sample, "total": len(paths), "size_buckets": buckets}
 
-    def get_health(self) -> dict:
+    def get_health(self, quote_table: bool = True) -> dict:
+        """With quote_table=False, explanations leave out column names and partition values."""
         with self._open() as snapshot:
             if isinstance(snapshot, LogSnapshot):
-                return self._health_from_log(snapshot)
+                return self._health_from_log(snapshot, quote_table)
             try:
                 history = snapshot.commits.first(MAX_HEALTH_COMMITS)
             except Exception as e:
@@ -927,10 +946,10 @@ class DeltaReader:
                     raise
                 log.warning("History unreadable, falling back to JSON log: %s", e)
                 self._discard(snapshot)
-                return self._health_from_log(snapshot.log.get())
-            return self._health(snapshot, history)
+                return self._health_from_log(snapshot.log.get(), quote_table)
+            return self._health(snapshot, history, quote_table)
 
-    def _health(self, snapshot: TableSnapshot, history: list[dict]) -> dict:
+    def _health(self, snapshot: TableSnapshot, history: list[dict], quote_table: bool) -> dict:
         version = snapshot.version
         metadata = snapshot.metadata
         last_vacuum = None
@@ -953,7 +972,7 @@ class DeltaReader:
             "current_version": version,
             **checkpoint,
             **self._findings(version, checkpoint, configuration, metadata.partition_columns,
-                             self._partitions(snapshot), history),
+                             self._partitions(snapshot), history, quote_table),
             "commits_searched": MAX_HEALTH_COMMITS,
             "commits_skipped": 0,
             "last_vacuum": _fmt_health_entry(last_vacuum),
@@ -961,7 +980,7 @@ class DeltaReader:
             "last_schema_change": _fmt_health_entry(last_schema_change),
         }
 
-    def _health_from_log(self, snapshot: LogSnapshot) -> dict:
+    def _health_from_log(self, snapshot: LogSnapshot, quote_table: bool) -> dict:
         s3 = snapshot.s3
         current_version = snapshot.version
 
@@ -1019,7 +1038,7 @@ class DeltaReader:
             "current_version": current_version,
             **checkpoint,
             **self._findings(current_version, checkpoint, configuration,
-                             (metadata or {}).get("partitionColumns") or [], None, history),
+                             (metadata or {}).get("partitionColumns") or [], None, history, quote_table),
             "commits_searched": MAX_HEALTH_COMMITS,
             "commits_skipped": commits_skipped,
             "last_vacuum": _fmt_health_entry(last_vacuum),

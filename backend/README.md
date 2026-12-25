@@ -14,6 +14,8 @@ lakescope s3://bucket/my_table    # a table on S3
 
 Each command starts LakeScope on your computer and opens the table in your browser.
 
+To let an AI assistant such as Claude or Cursor read a table's metadata, see [Use LakeScope from an AI assistant](https://github.com/lakescope/lakescope/blob/main/docs/mcp.md).
+
 With pip, you need Python 3.12 or newer and a virtual environment:
 
 ```bash

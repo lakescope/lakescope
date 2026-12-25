@@ -65,6 +65,8 @@ jobs:
       # As a user does, but with the wheel instead of the name on PyPI
       - name: Check that the UI and the API respond
         run: uv run --no-project --python ${{ matrix.python }} scripts/smoke_test.py uvx --python ${{ matrix.python }} --from "$(ls dist/*.whl)" lakescope
+      - name: Check the MCP server with a real client
+        run: uv run --no-project --python ${{ matrix.python }} --with "mcp>=2.4,<3" scripts/mcp_smoke_test.py uvx --python ${{ matrix.python }} --from "$(ls dist/*.whl)" lakescope
 
   ui:
     name: UI of the installed package
