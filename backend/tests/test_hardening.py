@@ -161,7 +161,7 @@ def test_oversized_commit_older_than_the_metadata_is_harmless(monkeypatch):
     monkeypatch.setattr(reader, "_get_checkpoint_version", lambda s3: None)
     monkeypatch.setattr(reader, "_list_log_versions", lambda *a, **k: [0, 1, 2])
     monkeypatch.setattr(reader, "_read_log_json", read)
-    assert LogSnapshot(reader, RuntimeError(), version=2).metadata == {"id": 2}
+    assert LogSnapshot(reader, RuntimeError()).metadata == {"id": 2}
 
 
 def test_history_lists_oversized_commits(client, monkeypatch):
