@@ -295,6 +295,8 @@ The reader lives in `backend/lakescope/delta_reader.py`. Swap `DeltaTable` for a
 
 GitHub runs the backend and end-to-end tests on every pull request. It also builds the package, installs it on Linux, macOS and Windows, and checks that the UI and API respond. If an end-to-end test fails, download its screenshots and traces from the `e2e-artifacts` artifact on the run's summary page.
 
+Claude also reviews every push to a pull request that is not a draft, using the rules in [CLAUDE.md](CLAUDE.md), and comments on the result. A green `review` check means that the review was posted, not that it found nothing. To change what it checks, edit `CLAUDE.md`; to change how it works, edit the [Code Review workflow](.github/workflows/code-review.yml). Both changes take effect once they are on `main`.
+
 ## Releasing
 
 1. Set the new version in `backend/pyproject.toml`, `backend/lakescope/__init__.py` and `frontend/package.json`, run `uv lock` in `backend/`, and merge that.
