@@ -158,12 +158,17 @@ def _is_checkpoint_error(e: Exception) -> bool:
     msg = str(e).lower()
     return (
         "parquet" in msg or "get_byte_ranges" in msg or "decoding response body" in msg
-        # An empty checkpoint, and one of less than 8 bytes. These errors do not name Parquet
-        or "invalid checkpoint" in msg or "less than footer" in msg
+        or _is_empty_checkpoint_error(e)
         or _is_path_error(e)
         # delta-rs refuses the whole table if one column has a type it does not know
         or _is_unknown_type_error(e)
     )
+
+
+def _is_empty_checkpoint_error(e: Exception) -> bool:
+    """Whether a checkpoint is empty, missing or shorter than 8 bytes. These errors do not name Parquet."""
+    msg = str(e).lower()
+    return "invalid checkpoint" in msg or "less than footer" in msg
 
 
 def _is_path_error(e: Exception) -> bool:
@@ -934,6 +939,8 @@ class DeltaReader:
             error = "A column has a type LakeScope does not know — file stats unavailable for this table"
         elif _is_path_error(reason):
             error = "The table's path has an unusual character — file stats unavailable for this table"
+        elif _is_empty_checkpoint_error(reason):
+            error = "The checkpoint is empty or damaged — file stats unavailable for this table"
         else:
             error = "Checkpoint parquet too large — file stats unavailable for this table"
         log.warning("get_files: file stats unavailable: %s", reason)

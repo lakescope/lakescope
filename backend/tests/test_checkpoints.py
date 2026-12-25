@@ -179,10 +179,13 @@ def test_an_empty_or_cut_off_checkpoint_falls_back_to_the_log(s3, client, tmp_pa
     checkpoint.write_bytes(checkpoint.read_bytes()[:size])
     upload(s3, tmp_path, BUCKET, f"checkpoints/cut-{size}")
     path = f"s3://{BUCKET}/checkpoints/cut-{size}"
+    answers = {}
     for endpoint in ("info", "history", "schema", "files", "health"):
-        answer, expected = (client.get(f"/api/{endpoint}", params={"path": p}) for p in (path, BROKEN_CHECKPOINT_TABLE))
-        assert answer.status_code == 200, answer.text
-        if endpoint in ("schema", "files"):
-            assert answer.json() == expected.json()
-    info = client.get("/api/info", params={"path": path}).json()
+        res = client.get(f"/api/{endpoint}", params={"path": path})
+        assert res.status_code == 200, res.text
+        answers[endpoint] = res.json()
+    assert answers["schema"] == client.get("/api/schema", params={"path": BROKEN_CHECKPOINT_TABLE}).json()
+    assert len(answers["history"]) == 14
+    assert answers["files"]["error"].startswith("The checkpoint is empty or damaged")
+    info = answers["info"]
     assert (info["version"], info["num_files"], info["total_size_bytes"]) == (13, None, None)
