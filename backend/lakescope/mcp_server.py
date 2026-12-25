@@ -35,7 +35,7 @@ from mcp import MCPError, stdio_server, types
 from mcp.server.lowlevel import Server
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from lakescope import __version__
+from lakescope import __version__, logs
 from lakescope import main as server
 from lakescope.delta_reader import MAX_HISTORY_COMMITS, DeltaReader
 
@@ -111,6 +111,19 @@ def _short(value: Any) -> Optional[str]:
     return f"{text[:MAX_TEXT_CHARS]}… [cut by LakeScope: {len(text):,} characters in total]"
 
 
+# Half of a character that needs two. JSON can hold one as an escape, but the protocol's UTF-8 cannot
+_HALF_CHARACTER = re.compile("[\ud800-\udfff]")
+
+
+def _sendable(text: str) -> str:
+    """The text with what cannot be sent replaced. It would end the server, not only this answer."""
+    return _HALF_CHARACTER.sub("\ufffd", text)
+
+
+def _is_cut(value: Any) -> bool:
+    return value is not None and len(str(value)) > MAX_TEXT_CHARS
+
+
 def _fit(items: list, max_chars: int = MAX_LIST_CHARS) -> list:
     """The first items, as many as fit in max_chars."""
     size = 0
@@ -173,6 +186,14 @@ def _size_notes(info: dict) -> list[str]:
     return ["The size of the files is unknown." if info["num_files"] else "The table has no files, so it has no size."]
 
 
+def _partition_columns(columns: list) -> tuple[list, list[str]]:
+    """The names that fit in an answer, and a note if some do not."""
+    names = _fit([_short(c) for c in columns])
+    if len(names) == len(columns):
+        return names, []
+    return names, [f"Only {len(names)} of {len(columns)} partition columns are in partition_columns."]
+
+
 def _table_info(reader: DeltaReader, args: _NoArguments) -> dict:
     with reader.one_version() as version:
         info = reader.get_info()
@@ -196,6 +217,8 @@ def _table_info(reader: DeltaReader, args: _NoArguments) -> dict:
     properties = _fit_dict(info["configuration"])
     if len(properties) < len(info["configuration"]):
         notes.append(f"Only {len(properties)} of {len(info['configuration'])} table properties are included.")
+    partition_columns, left_out = _partition_columns(info["partition_columns"])
+    notes += left_out
     return {
         "path": info["path"],
         "version": version,
@@ -206,7 +229,7 @@ def _table_info(reader: DeltaReader, args: _NoArguments) -> dict:
         "avg_file_size_bytes": info["avg_file_size_bytes"],
         "total_rows": info["total_rows"],
         "created_time": _time(info["created_time"]),
-        "partition_columns": [_short(c) for c in info["partition_columns"]] if metadata_known else None,
+        "partition_columns": partition_columns if metadata_known else None,
         "table_properties": properties if metadata_known else None,
         "last_commit": None if last is None else {
             "version": last["version"], "time": _time(_timestamp(last)), "operation": _short(last["operation"]),
@@ -243,17 +266,19 @@ def _history(reader: DeltaReader, args: _HistoryArguments) -> dict:
     with reader.one_version() as version:
         searched = reader.get_history(limit=wanted)
 
-    matching, undecided = [], 0
+    operation = args.operation and args.operation.strip().upper()
+    matching, undecided, named = [], 0, 0
     for entry in searched:
         time = _timestamp(entry)
         unnamed = entry["operation"] in ("NOT READ", "UNKNOWN")  # how the reader marks what it does not know
-        if (args.operation is not None and not unnamed
-                and args.operation.upper() not in str(entry["operation"]).upper()):
-            continue
+        if operation and not unnamed:
+            if operation not in str(entry["operation"]).upper():
+                continue
+            named += 1
         if by_time and time is not None and not (
                 (since is None or time >= since) and (until is None or time <= until)):
             continue
-        if (args.operation is not None and unnamed) or (by_time and time is None):
+        if (operation and unnamed) or (by_time and time is None):
             undecided += 1
             continue
         matching.append(entry)
@@ -273,25 +298,31 @@ def _history(reader: DeltaReader, args: _HistoryArguments) -> dict:
     unreadable = version + 1 - len(searched) if oldest is None else version - oldest + 1 - len(searched)
     if unreadable > 0:
         notes.append(f"{unreadable} commits have no details in the log that could be read. They are not included.")
-    # The period can begin after the oldest commit that was searched
-    covered = oldest == 0 or (
-        since is not None and oldest_time is not None and oldest_time < since)
-    if oldest and not covered:
+    if oldest:
+        # A period that begins after the oldest commit searched does not rule out older ones: the time of a commit
+        # comes from the clock of its writer, so it need not grow with the version
         if version - oldest + 1 < wanted:
             notes.append(f"The details that could be read start at version {oldest}. Older commits are no longer in "
                          "the log or do not describe themselves, so nothing is known about them.")
+        elif since is not None and oldest_time is not None and oldest_time < since:
+            notes.append(f"Only the newest {wanted:,} commits were searched, back to version {oldest}, which is from "
+                         f"before the period. One of the {oldest:,} older commits can only be in the period if the "
+                         "clock of its writer was wrong.")
         elif filtered:
             notes.append(f"Only the newest {wanted:,} commits were searched, back to version {oldest}. There are "
                          f"{oldest:,} older ones, which may match as well.")
         else:
             notes.append(f"There are {oldest:,} older commits, before version {oldest}. This answer does not "
                          "include them.")
+    if operation and searched and not named:
+        notes.append("None of the commits that were searched has an operation whose name contains this text. The names "
+                     "depend on the program that wrote the commit. Ask without operation to see those in use.")
     return {
         "table_version": version,
         "commits": commits,
         "matching_commits": len(matching),
         "searched_versions": None if oldest is None else {"newest": version, "oldest": oldest},
-        "complete": covered and len(commits) == len(matching) and not undecided and unreadable <= 0,
+        "complete": oldest == 0 and len(commits) == len(matching) and not undecided and unreadable <= 0,
         "notes": notes,
     }
 
@@ -303,6 +334,7 @@ def _schema(reader: DeltaReader, args: _SchemaArguments) -> dict:
     if not fields and info["num_files"] is None:
         return {"table_version": version, "columns": None, "total_columns": None, "partition_columns": None,
                 "complete": False, "notes": ["The columns could not be determined from the log that could be read."]}
+    page = fields[args.offset:args.offset + MAX_COLUMNS]
     # Not the rest of the metadata: it can hold values from the table, such as the highest identity value
     columns = _fit([{
         "name": _short(field["name"]),
@@ -311,18 +343,24 @@ def _schema(reader: DeltaReader, args: _SchemaArguments) -> dict:
         "is_partition_column": field["name"] in info["partition_columns"],
         "comment": _short(field["metadata"].get("comment")),
         "generated_expression": _short(field["generated_expression"]),
-    } for field in fields[args.offset:args.offset + MAX_COLUMNS]])
-    notes = []
+    } for field in page])
+    partition_columns, notes = _partition_columns(info["partition_columns"])
     end = args.offset + len(columns)
     if len(columns) < len(fields):
         notes.append(f"This answer has {len(columns)} of {len(fields):,} columns, after skipping {args.offset:,}."
                      + (f" Use offset {end} for the next ones." if end < len(fields) else ""))
+    cut = sum(any(map(_is_cut, (field["name"], field["type"], field["metadata"].get("comment"),
+                                field["generated_expression"]))) for field in page[:len(columns)])
+    if cut:
+        notes.append(f"{cut} of the columns in this answer have a text, such as the type, that was cut after "
+                     f"{MAX_TEXT_CHARS:,} characters. No tool returns the rest.")
     return {
         "table_version": version,
         "columns": columns,
         "total_columns": len(fields),
-        "partition_columns": [_short(c) for c in info["partition_columns"]],
-        "complete": len(columns) == len(fields),
+        "partition_columns": partition_columns,
+        "complete": (len(columns) == len(fields) and not cut
+                     and len(partition_columns) == len(info["partition_columns"])),
         "notes": notes,
     }
 
@@ -408,15 +446,15 @@ TOOLS = {
     "table_history": _Tool(
         "Table history", "Reading history",
         "The table's commits, newest first: when each ran, what it did, how many files and rows it changed, and its "
-        "parameters, such as the condition of a delete. Rows can be removed by DELETE and MERGE, and by a WRITE "
-        "whose mode is Overwrite. Can be limited to an operation and a period. complete is false if commits that "
-        "may matter were left out.",
+        "parameters, such as the condition of a delete. Rows can be removed by DELETE, MERGE, TRUNCATE and RESTORE, by "
+        "a WRITE whose mode is Overwrite, and by replacing the table. Can be limited to an operation and a period. "
+        "complete is false if commits that may match were left out or not searched.",
         _HistoryArguments, _history,
     ),
     "table_schema": _Tool(
         "Table schema", "Reading schema",
         "The table's columns with their types, comments and generated-column expressions, and which ones it is "
-        "partitioned by. Holds no values from the table.",
+        "partitioned by. complete is false if columns or parts of long texts were left out.",
         _SchemaArguments, _schema,
     ),
     "table_file_sizes": _Tool(
@@ -438,10 +476,6 @@ TOOLS = {
 # Failures
 # -----------------------------------------------------------------------------
 
-_EXPIRED = {"ExpiredToken", "ExpiredTokenException", "RequestExpired", "TokenRefreshRequired"}
-_REJECTED = {"InvalidAccessKeyId", "SignatureDoesNotMatch", "InvalidToken", "InvalidClientTokenId",
-             "UnrecognizedClientException"}
-_DENIED = {"AccessDenied", "AccessDeniedException", "AllAccessDisabled"}
 _SIGN_IN_ERRORS = (SSOError, LoginError, TokenRetrievalError, NoAuthTokenError, CredentialRetrievalError,
                    RefreshWithMFAUnsupportedError)
 _RENEW = ("Get new ones, for example with aws sso login. If they are set as environment variables, change them in "
@@ -458,13 +492,13 @@ def _access_problem(e: Exception) -> Optional[str]:
     else:
         found = re.search(r"<Code>(\w+)</Code>", str(e))
         code = found[1] if found else None
-    if code in _EXPIRED or isinstance(e, _SIGN_IN_ERRORS):
+    if code in logs.EXPIRED or isinstance(e, _SIGN_IN_ERRORS):
         return f"The AWS credentials have expired or could not be renewed. {_RENEW}"
-    if code in _REJECTED or isinstance(e, PartialCredentialsError):
+    if code in logs.REJECTED or isinstance(e, PartialCredentialsError):
         return f"AWS did not accept the credentials. {_RENEW}"
     if isinstance(e, ProfileNotFound):
         return "The AWS profile that AWS_PROFILE names does not exist on this computer."
-    if code in _DENIED:
+    if code in logs.DENIED:
         return ("S3 refused access to this table. The AWS credentials need s3:GetObject and s3:ListBucket on the "
                 "bucket.")
     if code == "NoSuchBucket":
@@ -472,15 +506,6 @@ def _access_problem(e: Exception) -> Optional[str]:
     if isinstance(e, TableNotFoundError):
         return "There is no Delta table at the path that this MCP server was started with."
     return None
-
-
-class _LogFormatter(logging.Formatter):
-    """Leaves out the answers of S3, which can hold the session token and the access key ID."""
-
-    _S3_ERROR = re.compile(r"<Error>.*?(?:</Error>|\Z)", re.DOTALL)
-
-    def format(self, record: logging.LogRecord) -> str:
-        return self._S3_ERROR.sub("[answer of S3 left out]", super().format(record))
 
 
 def _call(table: str, tool: _Tool, arguments: dict) -> dict | _Failure:
@@ -536,9 +561,11 @@ def make_server(table: str) -> Server:
         # In a thread, because the reader blocks
         answer = await anyio.to_thread.run_sync(_call, table, tool, params.arguments or {})
         if isinstance(answer, _Failure):
-            return types.CallToolResult(content=[types.TextContent(type="text", text=answer.message)], is_error=True)
-        text = json.dumps(answer, ensure_ascii=False)
-        return types.CallToolResult(content=[types.TextContent(type="text", text=text)], structured_content=answer)
+            content = [types.TextContent(type="text", text=_sendable(answer.message))]
+            return types.CallToolResult(content=content, is_error=True)
+        text = _sendable(json.dumps(answer, ensure_ascii=False))
+        return types.CallToolResult(content=[types.TextContent(type="text", text=text)],
+                                    structured_content=json.loads(text))
 
     return Server("lakescope", version=__version__, title="LakeScope", instructions=INSTRUCTIONS,
                   on_list_tools=list_tools, on_call_tool=call_tool)
@@ -547,7 +574,7 @@ def make_server(table: str) -> Server:
 def serve(table: str, is_local: bool) -> None:
     """Answer an assistant until it closes standard input. Logs go to standard error."""
     for handler in logging.getLogger().handlers:
-        handler.setFormatter(_LogFormatter("%(levelname)s  %(name)s  %(message)s"))
+        handler.setFormatter(logs.LogFormatter("%(levelname)s  %(name)s  %(message)s"))
     # Only the table itself, also for the sample tables
     server.LOCAL_ROOT = Path(table) if is_local else None
     mcp = make_server(table)

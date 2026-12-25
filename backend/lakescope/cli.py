@@ -142,17 +142,34 @@ def _run(args: argparse.Namespace) -> None:
 
 
 def _run_mcp(args: argparse.Namespace) -> None:
-    try:
-        with _find_table(args.table) as (table, local_root):
-            # Imported here for the same reason as in _serve
-            from lakescope import mcp_server
+    found = _find_table(args.table)
+    with found as (table, local_root):
+        # Imported here for the same reason as in _serve
+        from lakescope import mcp_server
 
-            mcp_server.serve(table, is_local=local_root is not None)
-    except SystemExit as e:
-        # Stopped by a signal. A normal exit would wait for the thread that reads standard input, which
-        # only ends when the assistant closes it
-        logging.shutdown()
-        os._exit(e.code)
+        def stop(number: int, _: object) -> None:
+            """Remove the demo tables and end the process at once.
+
+            An exception would be raised inside whichever task is running, which the event loop can take for a
+            failure of that task. A normal exit would wait for the thread that reads standard input, which only
+            ends when the assistant closes it.
+            """
+            for name in _stop_signals(is_mcp=True):
+                signal.signal(name, signal.SIG_IGN)  # a second signal must not interrupt this
+            try:
+                found.__exit__(None, None, None)
+            finally:
+                os._exit(128 + number)
+
+        for name in _stop_signals(is_mcp=True):
+            signal.signal(name, stop)
+        mcp_server.serve(table, is_local=local_root is not None)
+
+
+def _stop_signals(is_mcp: bool) -> list[signal.Signals]:
+    """The signals to exit on, where the system has them. uvicorn handles SIGINT itself."""
+    names = ("SIGTERM", "SIGHUP", *(["SIGINT"] if is_mcp else []))
+    return [getattr(signal, name) for name in names if hasattr(signal, name)]
 
 
 def main() -> None:
@@ -162,9 +179,8 @@ def main() -> None:
     # standard output carries the protocol
     logging.basicConfig(level=logging.WARNING, format="%(levelname)s  %(name)s  %(message)s")
     # Exit normally when stopped or when the terminal closes, so that the demo tables are removed
-    for name in ("SIGTERM", "SIGHUP", *(["SIGINT"] if is_mcp else [])):
-        if hasattr(signal, name):
-            signal.signal(getattr(signal, name), lambda number, _: sys.exit(128 + number))
+    for name in _stop_signals(is_mcp):
+        signal.signal(name, lambda number, _: sys.exit(128 + number))
     try:
         (_run_mcp if is_mcp else _run)(args)
     except (UsageError, InvalidPath) as e:

@@ -20,7 +20,7 @@ from mcp import Client, StdioServerParameters
 from test_checkpoints import _write_commits
 from test_snapshots import loads  # noqa: F401 (a fixture)
 
-from lakescope import findings, main, mcp_server
+from lakescope import findings, logs, main, mcp_server
 from lakescope.sample_data.tables import (
     TYPES_KEY,
     _table,
@@ -101,8 +101,8 @@ def test_a_client_reads_a_table_on_s3():
     assert results[0].structured_content["path"] == TABLE
 
 
-def _raw(command: list[str], *calls, env=None) -> tuple[list[dict], subprocess.CompletedProcess]:
-    """Talk to the server without the SDK, to see everything it writes. Returns the messages."""
+def _messages(*calls) -> list[bytes]:
+    """What a client writes to call each tool without arguments."""
     messages = [
         {"id": 0, "method": "initialize", "params": {
             "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}}},
@@ -110,15 +110,21 @@ def _raw(command: list[str], *calls, env=None) -> tuple[list[dict], subprocess.C
         *({"id": i, "method": "tools/call", "params": {"name": name, "arguments": {}}}
           for i, name in enumerate(calls, start=1)),
     ]
+    return [json.dumps({"jsonrpc": "2.0", **message}).encode() + b"\n" for message in messages]
+
+
+def _raw(command: list[str], *calls, env=None) -> tuple[list[dict], subprocess.CompletedProcess]:
+    """Talk to the server without the SDK, to see everything it writes. Returns the messages."""
+    messages = _messages(*calls)
     process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
     timer = threading.Timer(60, process.kill)
     timer.start()
     lines = []
     try:
         for message in messages:
-            process.stdin.write(json.dumps({"jsonrpc": "2.0", **message}).encode() + b"\n")
+            process.stdin.write(message)
             process.stdin.flush()
-            if "id" in message:
+            if b'"id"' in message:
                 lines.append(process.stdout.readline())
         process.stdin.close()
         lines += process.stdout.readlines()
@@ -155,6 +161,42 @@ def test_a_table_that_breaks_while_the_server_runs(local, tmp_path):
     assert [reply["result"]["isError"] for reply in replies[1:]] == [True] * 5
     assert "See the log of this MCP server for details" in replies[1]["result"]["content"][0]["text"]
     assert b"Traceback" in process.stderr
+
+
+def _write_table(folder, commits: list[dict], fields: list[dict] | None = None, **metadata) -> None:
+    """Write a log by hand, with one dict of commitInfo per commit."""
+    log = folder / "_delta_log"
+    log.mkdir(parents=True)
+    fields = fields or [{"name": "id", "type": "long", "nullable": True, "metadata": {}}]
+    first = [
+        {"protocol": {"minReaderVersion": 1, "minWriterVersion": 2}},
+        {"metaData": {"id": "t", "format": {"provider": "parquet", "options": {}}, "partitionColumns": [],
+                      "schemaString": json.dumps({"type": "struct", "fields": fields}), "configuration": {},
+                      "createdTime": 0, **metadata}},
+    ]
+    for version, info in enumerate(commits):
+        actions = [{"commitInfo": info}, *(first if version == 0 else [])]
+        (log / f"{version:020d}.json").write_text("\n".join(map(json.dumps, actions)))
+
+
+def test_half_a_character_in_the_table_does_not_stop_the_server(local, tmp_path):
+    folder, half = tmp_path / "table", "a\ud800b"
+    _write_table(folder, [{"timestamp": 1, "operation": "DELETE", "userMetadata": half,
+                           "operationParameters": {"predicate": half, half: "x"}}],
+                 [{"name": "id", "type": "long", "nullable": True, "metadata": {"comment": half}}],
+                 configuration={"note": half})
+    # delta-rs refuses such text, so it is read only if the checkpoint is not readable
+    (folder / f"_delta_log/{0:020d}.checkpoint.parquet").write_bytes(b"not a parquet file")
+    (folder / "_delta_log/_last_checkpoint").write_text('{"version": 0, "size": 1}')
+    replies, process = _raw([sys.executable, "-m", "lakescope", "mcp", local()], *TOOLS)
+    assert process.returncode == 0
+    info, history, schema, *_ = (reply["result"]["structuredContent"] for reply in replies[1:])
+    assert info["table_properties"] == {"note": "a\ufffdb"}
+    [commit] = history["commits"]
+    assert commit["user_note_or_engine"] == "a\ufffdb"
+    assert commit["parameters"] == {"predicate": "a\ufffdb", "a\ufffdb": "x"}
+    assert schema["columns"][0]["comment"] == "a\ufffdb"
+    assert json.loads(replies[2]["result"]["content"][0]["text"]) == history
 
 
 def test_a_path_that_is_not_a_table_writes_nothing_to_standard_output(tmp_path):
@@ -291,6 +333,33 @@ def test_only_the_table_is_open_even_for_the_demo(monkeypatch, tmp_path):
     assert main.LOCAL_ROOT is None
 
 
+@pytest.mark.skipif(os.name != "posix", reason="Windows ends the process without a signal")
+@pytest.mark.parametrize("number", [signal.SIGTERM, signal.SIGINT, signal.SIGHUP] if os.name == "posix" else [])
+def test_a_signal_while_an_answer_is_written_stops_the_server(tmp_path, number):
+    # The signal arrives in a task of the event loop, which would report an exception there as its own failure
+    code = f"""
+import json, os, sys
+from lakescope import cli, mcp_server
+def dumps(*args, **kwargs):
+    os.kill(os.getpid(), {number:d})
+    return json.dumps(*args, **kwargs)
+mcp_server.json = type("json", (), {{"dumps": staticmethod(dumps), "loads": staticmethod(json.loads)}})
+sys.argv = ["lakescope", "mcp", "demo"]
+cli.main()
+"""
+    process = subprocess.Popen([sys.executable, "-c", code], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE, env={**os.environ, "TMPDIR": str(tmp_path)})
+    try:
+        for message in _messages("table_file_sizes"):
+            process.stdin.write(message)
+        process.stdin.flush()  # standard input stays open
+        assert process.wait(timeout=30) == 128 + number
+        assert b"Traceback" not in process.stderr.read()
+        assert not list(tmp_path.glob("lakescope-demo-*"))
+    finally:
+        process.kill()
+
+
 @pytest.mark.skipif(os.name != "posix", reason="Creating symlinks needs extra rights on Windows")
 def test_a_link_out_of_the_table_is_refused_while_the_server_runs(local, tmp_path):
     build_customers(tmp_path / "table")
@@ -419,10 +488,23 @@ def test_a_table_with_10000_commits_gives_a_limited_answer(local, tmp_path):
         assert answer["commits"] == [] and answer["complete"] is False
         assert "Only the newest 1,000 commits were searched" in answer["notes"][0]
     assert (len(writes["commits"]), writes["matching_commits"], writes["complete"]) == (25, 1000, False)
-    # The period is within what was searched, so this one is complete
-    assert (len(recent["commits"]), recent["complete"], recent["notes"]) == (10, True, [])
+    # The period begins after the oldest commit that was searched, but a clock can have been wrong
+    assert (len(recent["commits"]), recent["complete"]) == (10, False)
+    assert "back to version 9000, which is from before the period" in recent["notes"][0]
     assert "Only the newest 1,000 commits were searched." in health["notes"]
     assert max(len(result.content[0].text) for result in results) < 60_000
+
+
+def test_a_commit_that_was_not_searched_can_match_if_clocks_were_uneven(local, tmp_path):
+    hour = 3_600_000
+    # The search ends at version 200, which claims to be from before the period. The delete before it is within
+    _write_table(tmp_path / "table", [
+        {"timestamp": 0 if version == 200 else 2 * hour + version, "operation": "DELETE" if version == 150 else "WRITE"}
+        for version in range(1200)])
+    history = _ask(local(), "table_history", operation="DELETE", since="1970-01-01T01:00:00Z")
+    assert history["searched_versions"] == {"newest": 1199, "oldest": 200}
+    assert history["commits"] == [] and history["complete"] is False
+    assert "One of the 200 older commits can only be in the period if" in history["notes"][0]
 
 
 def test_filters(local, tmp_path):
@@ -434,6 +516,11 @@ def test_filters(local, tmp_path):
     assert _ask(path, "table_history", until=today)["commits"][0]["version"] == 13  # the whole day
     assert _ask(path, "table_history", since="2100-01-01")["commits"] == []
     assert _ask(path, "table_history", until="2000-01-01")["complete"] is True
+    assert _ask(path, "table_history", operation=" vacuum ")["commits"] == vacuum["commits"]
+    assert vacuum["notes"] == []
+    unknown = _ask(path, "table_history", operation="FROBNICATE")
+    assert unknown["commits"] == [] and "FROBNICATE" not in unknown["notes"][-1]
+    assert "None of the commits that were searched has an operation whose name contains this text" in unknown["notes"][-1]
 
 
 @pytest.mark.parametrize("arguments, message", [
@@ -476,6 +563,38 @@ def test_long_texts_and_many_columns_are_cut(local, tmp_path):
     commit = _ask(path, "table_history")["commits"][0]
     assert len(commit["parameters"]) + commit["parameters_left_out"] == 50
     assert len(json.dumps(commit)) < 7000
+
+
+@pytest.mark.parametrize("broken", [False, True])
+def test_a_cut_type_makes_the_schema_incomplete(local, tmp_path, broken):
+    nested = {"type": "struct", "fields": [
+        {"name": f"field{i}", "type": "long", "nullable": True, "metadata": {}} for i in range(200)]}
+    folder = tmp_path / "table"
+    _write_table(folder, [{"timestamp": 1, "operation": "CREATE TABLE"}], [
+        {"name": "id", "type": "long", "nullable": True, "metadata": {}},
+        {"name": "nested", "type": nested, "nullable": True, "metadata": {}}])
+    if broken:
+        DeltaTable(str(folder)).create_checkpoint()
+        break_checkpoint(folder)
+    schema = _ask(local(), "table_schema")
+    assert "[cut by LakeScope: " in schema["columns"][1]["type"]
+    assert (len(schema["columns"]), schema["total_columns"], schema["complete"]) == (2, 2, False)
+    assert schema["notes"][0].startswith("1 of the columns in this answer have a text")
+
+
+def test_partition_columns_are_limited(local, tmp_path):
+    names = [f"{i:03d}" + "x" * 900 for i in range(299)]
+    _write_table(tmp_path / "table", [{"timestamp": 1, "operation": "CREATE TABLE"}],
+                 [{"name": name, "type": "long", "nullable": True, "metadata": {}} for name in ["id", *names]],
+                 partitionColumns=names)
+    path = local()
+    for tool in ("table_info", "table_schema"):
+        answer = _ask(path, tool)
+        listed = answer["partition_columns"]
+        assert 0 < len(listed) < 299 and listed == names[:len(listed)]
+        assert f"Only {len(listed)} of 299 partition columns are in partition_columns." in answer["notes"]
+        assert len(json.dumps(answer)) < 120_000
+    assert answer["complete"] is False
 
 
 def test_a_table_without_a_readable_checkpoint_says_what_is_unknown():
@@ -569,12 +688,13 @@ TOKEN, KEY_ID, SECRET = "SESSIONTOKENVALUE", "AKIAKEYIDVALUE", "SECRETKEYVALUE"
 
 
 @contextlib.contextmanager
-def _s3_that_refuses(code: str, status: int):
+def _s3_that_refuses(code: str, status: int, answer: str | None = None):
     """An S3 endpoint that answers like AWS, which repeats the session token and the key ID."""
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
             body = (f'<?xml version="1.0" encoding="UTF-8"?>\n<Error><Code>{code}</Code><Message>No</Message>'
-                    f"<Token-0>{TOKEN}</Token-0><AWSAccessKeyId>{KEY_ID}</AWSAccessKeyId></Error>").encode()
+                    f"<Token-0>{TOKEN}</Token-0><AWSAccessKeyId>{KEY_ID}</AWSAccessKeyId></Error>")
+            body = (body if answer is None else answer).encode()
             self.send_response(status)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
@@ -610,6 +730,39 @@ def test_refused_credentials_give_a_clear_message_without_secrets(code, status, 
     assert not [secret for secret in (TOKEN, KEY_ID, SECRET) if secret in output]
 
 
+@pytest.mark.parametrize("answer", [
+    f"<Error><Code>AccessDenied</Code><Message>No {TOKEN}</Message></Error>",  # boto3 quotes the message
+    f'{{"message": "No", "token": "{TOKEN}", "key": "{KEY_ID}"}}',
+    f"<html><body>{TOKEN} {KEY_ID}</body></html>",
+    f"No: {TOKEN}: {KEY_ID}",
+], ids=["message", "json", "html", "text"])
+def test_an_answer_of_s3_in_any_format_stays_out_of_the_output(answer):
+    with _s3_that_refuses("", 403, answer) as endpoint:
+        env = {**os.environ, "AWS_ENDPOINT_URL": endpoint, "AWS_ACCESS_KEY_ID": KEY_ID,
+               "AWS_SECRET_ACCESS_KEY": SECRET, "AWS_SESSION_TOKEN": TOKEN}
+        env.pop("AWS_REGION")  # looking it up fails too, and is logged
+        replies, process = _raw([sys.executable, "-m", "lakescope", "mcp", "s3://bucket/table"], *TOOLS, env=env)
+    assert all(reply["result"]["isError"] for reply in replies[1:])
+    output = (process.stdout + process.stderr).decode()
+    assert "Could not auto-detect region" in output
+    assert not [secret for secret in (TOKEN, KEY_ID, SECRET) if secret in output]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Runs a shell script")
+def test_the_output_of_a_failing_credential_process_stays_out_of_the_output(tmp_path):
+    script = tmp_path / "credentials.sh"
+    script.write_text(f"#!/bin/sh\necho 'No {TOKEN}' >&2\nexit 1\n")
+    script.chmod(0o755)
+    (tmp_path / "config").write_text(f"[default]\ncredential_process = {script}\n")
+    env = {name: value for name, value in os.environ.items() if not name.startswith("AWS_")}
+    env |= {"AWS_CONFIG_FILE": str(tmp_path / "config"), "AWS_SHARED_CREDENTIALS_FILE": str(tmp_path / "none"),
+            "AWS_EC2_METADATA_DISABLED": "true"}
+    replies, process = _raw([sys.executable, "-m", "lakescope", "mcp", "s3://bucket/table"], *TOOLS, env=env)
+    assert "could not be renewed" in replies[1]["result"]["content"][0]["text"]
+    output = (process.stdout + process.stderr).decode()
+    assert "CredentialRetrievalError" in output and TOKEN not in output
+
+
 def test_missing_credentials_give_a_clear_message(tmp_path):
     env = {name: value for name, value in os.environ.items() if not name.startswith("AWS_")}
     env |= {"HOME": str(tmp_path), "USERPROFILE": str(tmp_path), "AWS_REGION": "us-east-1",
@@ -635,7 +788,7 @@ def test_errors_of_the_aws_sdk_are_explained(monkeypatch, error, message):
 
 def test_the_log_leaves_out_an_answer_of_s3_that_was_cut_off():
     record = logging.LogRecord("x", logging.ERROR, "", 0, f"failed: <Error><Token-0>{TOKEN}", (), None)
-    assert mcp_server._LogFormatter("%(message)s").format(record) == "failed: [answer of S3 left out]"
+    assert logs.LogFormatter("%(message)s").format(record) == "failed: [answer of S3 left out]"
 
 
 def test_a_missing_table_says_so(local, tmp_path):

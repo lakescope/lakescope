@@ -10,10 +10,10 @@ LakeScope itself sends nothing to an AI provider. The assistant does: **everythi
 
 | Sent when the assistant asks for it | Never returned |
 |---|---|
-| Table path, name, comment and properties | Rows |
+| Table path, name, comment and properties, such as **the condition of a CHECK constraint, which can contain real values** (`id > 1000`) | Rows |
 | Column names, types, comments and generated-column expressions | Smallest and largest values of columns, and other file statistics |
 | Commits: time, operation, numbers of files and rows, and the user name, commit note or engine | Names of data files |
-| Parameters of commits, such as **the condition of a delete or merge, which can contain real values** (`customer_id = 42`) | Partition values, other than those in commit parameters |
+| Parameters of commits, such as **the condition of a delete or merge, which can contain real values** (`customer_id = 42`) | Partition values, other than those in texts such as commit parameters |
 | Number, size and size ranges of files; health findings and suggested commands | AWS credentials |
 
 The path of a local table can contain your user name.
@@ -84,7 +84,8 @@ All tools only read. None accepts a path: the only table they can read is the on
 The answers come from the same code as the [HTTP API](api.md), with these differences:
 
 - **Unknown values** are `null`, and `notes` say what is missing and why. `null` never means 0.
-- **Limits**: an answer has at most 100 commits or 200 columns, and fewer if they are very long. Only the newest 1,000 commits can be searched. Long texts are cut after 1,000 characters. When something was left out, the answer says so; history and schema also have `complete`, which is then `false`.
+- **Limits**: an answer has at most 100 commits or 200 columns, and fewer if they are very long. Only the newest 1,000 commits can be searched. Long texts are cut after 1,000 characters, and no tool returns the rest. When something was left out, the answer says so.
+- **`complete`**: `table_history` returns `false` if commits that may match were left out or not searched. A cut commit parameter does not change it. For a table with more than 1,000 commits, or whose old commits were cleaned up, it is always `false`, even if the period is recent, because the times of commits come from the clocks of their writers and need not be in order. `table_schema` returns `false` if columns or parts of long texts were left out.
 - **Findings** do not name columns or partitions in their explanation. The UI does.
 - `user_note_or_engine` is the `user` of the HTTP API: the log's user name or, if there is none, the commit note or the engine.
 
@@ -98,9 +99,9 @@ Comments, commit notes, table properties and similar text come from whoever writ
 
 ## Troubleshooting
 
-- **The assistant cannot start the server**: run the same command in a terminal. If it prints an error, fix that first. If it prints nothing and waits, it works; stop it with Ctrl+C.
+- **The assistant cannot start the server**: run the same command in a terminal. If it prints an error, fix that first. If it prints nothing and waits, it has started; stop it with Ctrl+C. This does not check a path on S3 or the AWS credentials. They are first used when the assistant calls a tool, and its answer says what is wrong.
 - **No AWS credentials found**: assistants pass on only some environment variables. Set `AWS_PROFILE` in the assistant's settings, as above.
 - **Expired credentials**: sign in again, for example with `aws sso login`. If you set credentials as environment variables, change them there and restart the server.
-- **Details of an error** are in the assistant's log of the server, because LakeScope writes its log to standard error. Answers of S3 are left out of it, as they can contain a session token.
+- **Details of an error** are in the assistant's log of the server, because LakeScope writes its log to standard error. Answers of S3 and AWS credentials are left out of it.
 
 The [environment variables](configuration.md#environment-variables) `ALLOWED_BUCKETS`, `MAX_CACHED_TABLES` and those for AWS work here too. Calls that follow each other [share one loaded copy](configuration.md#loaded-tables) of the table.

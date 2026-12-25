@@ -16,7 +16,7 @@ from deltalake import DeltaTable
 from typing import Any, Optional
 import logging
 
-from lakescope import findings
+from lakescope import findings, logs
 from lakescope.local_paths import LocalLogClient, file_tag, is_local
 from lakescope.snapshots import Once, SharedList, SnapshotStore
 
@@ -124,6 +124,7 @@ def _resolve_storage_options(profile: Optional[str], region: str) -> dict:
             "No AWS credentials found. Set AWS_PROFILE, or AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY, "
             "and start LakeScope again"
         )
+    logs.hide(frozen.access_key, frozen.secret_key, frozen.token)
     opts = {
         "AWS_ACCESS_KEY_ID": frozen.access_key,
         "AWS_SECRET_ACCESS_KEY": frozen.secret_key,
