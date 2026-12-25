@@ -8,7 +8,7 @@ from conftest import BROKEN_CHECKPOINT_TABLE, BUCKET, TABLE
 from deltalake import DeltaTable
 from werkzeug.serving import WSGIRequestHandler
 
-from lakescope import findings
+from lakescope import findings, main
 from lakescope.delta_reader import DeltaReader
 from lakescope.findings import DAY_MS, MB, Commit, Partition, TableState, evaluate
 from lakescope.sample_data.tables import CUSTOMERS_KEY, SMALL_FILES_KEY, build_customers, build_small_files, upload
@@ -274,6 +274,7 @@ def test_the_rules_make_no_s3_requests(client, monkeypatch, path):
     _health(client, path)
     with_rules = sorted(requests)
     requests.clear()
+    main.SNAPSHOTS.clear()
     monkeypatch.setattr(DeltaReader, "_partitions", lambda *args: None)
     monkeypatch.setattr(DeltaReader, "_findings", lambda *args: {})
     _health(client, path)

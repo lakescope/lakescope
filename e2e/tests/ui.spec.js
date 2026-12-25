@@ -64,6 +64,21 @@ test('entering a path shows the table', async ({ page }) => {
   await expect(page.getByTestId('error')).toHaveCount(0)
 })
 
+test('three pages opened at once all load', async ({ context }) => {
+  const pages = await Promise.all([ORDERS, ORDERS, BROKEN].map(async path => {
+    const page = await context.newPage()
+    await page.goto(`/?${new URLSearchParams({ path })}`)
+    return page
+  }))
+  for (const page of pages) {
+    await expect(page.getByTestId('path-bar')).toContainText(`v${LATEST}`)
+    await expect(page.getByTestId('health-current-version')).toContainText(`v${LATEST}`)
+    await expectSelected(page, LATEST)
+    await expect(page.getByTestId('schema')).toContainText('day')
+    await expect(page.getByTestId('error')).toHaveCount(0)
+  }
+})
+
 test('the schema panel shows types, badges and comments without cutting them off', async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 720 })
   await load(page, TYPES)

@@ -42,6 +42,8 @@ The end-to-end tests run in Docker; see [Run Docker without AWS](docker.md#run-d
 
 The reader lives in `backend/lakescope/delta_reader.py`. Swap `DeltaTable` for a different table format (e.g. `pyiceberg.table.Table`) and expose the same API surface to add Iceberg support.
 
+Endpoints read from a snapshot: one version of a table that several requests share (`TableSnapshot`, or `LogSnapshot` when only the JSON log can be read). `backend/lakescope/snapshots.py` keeps them. Never change a snapshot after it is made; a `DeltaTable` changes when it is updated, so copy what an endpoint needs into the snapshot instead.
+
 ## Pull request checks
 
 GitHub runs the backend and end-to-end tests on every pull request. It also builds the package, installs it on Linux, macOS and Windows, and checks that the UI and API respond. If an end-to-end test fails, download its screenshots and traces from the `e2e-artifacts` artifact on the run's summary page.

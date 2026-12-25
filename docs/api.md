@@ -17,6 +17,8 @@ The examples use S3. If LakeScope was started on a local folder, `path` and `pre
 | `GET /api/health?path=s3://…` | Vacuum, optimize, checkpoint status (searches the newest 1000 commits). `last_vacuum` is `null` if [no VACUUM is in the log](health.md#vacuum-in-the-health-panel). `findings` and `not_evaluated` are described under [Health findings](health.md#health-findings) |
 | `GET /api/browse?prefix=s3://…` | List folders (`dirs`) and Delta tables (`tables`) under a prefix; see [Browsing](#browsing) |
 
+For up to 5 seconds, requests for the same table are answered from one loaded copy, so a commit can take that long to appear. See [Loaded tables](configuration.md#loaded-tables).
+
 ### Column types
 
 `/api/schema` returns each column's `type` as compact text, using Delta's own type names (`long`, not Spark SQL's `bigint`):
