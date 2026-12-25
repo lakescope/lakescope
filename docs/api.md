@@ -11,13 +11,19 @@ The examples use S3. If LakeScope was started on a local folder, `path` and `pre
 | Endpoint | Description |
 |---|---|
 | `GET /api/info?path=s3://…` | Table metadata, version, file count, size. `total_rows` excludes rows deleted through deletion vectors, and is `null` if any live file has no row count in its statistics |
-| `GET /api/history?path=s3://…&limit=N` | Commit history (newest first); `N` is 1–1000, default 100 |
+| `GET /api/history?path=s3://…&limit=N` | Commit history (newest first); `N` is 1–1000, default 100. A commit that does not say what it did is listed too; see [Commits without information](#commits-without-information) |
 | `GET /api/schema?path=s3://…` | Current schema fields; see [Column types](#column-types) |
 | `GET /api/files?path=s3://…` | Active files + size-bucket distribution; `num_records` counts every row stored in the file, including those a deletion vector marks as deleted |
 | `GET /api/health?path=s3://…` | Vacuum, optimize, checkpoint status (searches the newest 1000 commits). `last_vacuum` is `null` if [no VACUUM is in the log](health.md#vacuum-in-the-health-panel). `findings` and `not_evaluated` are described under [Health findings](health.md#health-findings) |
 | `GET /api/browse?prefix=s3://…` | List folders (`dirs`) and Delta tables (`tables`) under a prefix; see [Browsing](#browsing) |
 
 For up to 5 seconds, requests for the same table are answered from one loaded copy, so a commit can take that long to appear. See [Loaded tables](configuration.md#loaded-tables).
+
+### Commits without information
+
+The `commitInfo` record in a Delta commit is optional, and some writers leave it out. `/api/history` still lists such a commit under its own version, with the `operation` `UNKNOWN`, the `user` `unknown`, and `null` for the time and all metrics. If only the operation is missing, the other fields are filled in.
+
+`commits_without_info` in `/api/health` counts the commits without an operation that were found before the search ended. The search ends when the last VACUUM, OPTIMIZE and schema change are all found, or after 1,000 commits. If it is not 0, one of these commits may be a later VACUUM, OPTIMIZE or schema change than the one reported.
 
 ### Column types
 

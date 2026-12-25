@@ -22,6 +22,7 @@ for (const [name, commit1, expected] of [
   ['a Spark append without a removed count', commit(1, 'WRITE', 1, null, { mode: 'Append' }), 'v0: 2, v1: 3, v2: 4'],
   ['a commit without file metrics', commit(1, 'WRITE'), 'v0: unknown, v1: 3, v2: 4'],
   ['a commit that was not read', commit(1, 'NOT READ'), 'v0: unknown, v1: 3, v2: 4'],
+  ['a commit without information', commit(1, 'UNKNOWN'), 'v0: unknown, v1: 3, v2: 4'],
   ['an overwrite without a removed count', commit(1, 'WRITE', 3, null, { mode: 'Overwrite' }), 'v0: unknown, v1: 3, v2: 4'],
 ]) {
   test(`file counts before ${name}`, async ({ page }) => {

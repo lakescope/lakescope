@@ -57,6 +57,7 @@ Open **http://localhost:3000** and paste one of the sample paths:
 | `s3://lake/test/no-vacuum-broken.delta` | The customers table with an unreadable checkpoint |
 | `s3://lake/test/types.delta` | An empty table with nested, decimal, generated and commented columns, for the schema panel |
 | `s3://lake/test/small-files.delta` | 12 small files, so the health panel suggests OPTIMIZE |
+| `s3://lake/test/no-commit-info.delta` | A table where commit 4 has no `commitInfo`, so it is shown as `UNKNOWN` |
 
 This setup always uses fixed dummy credentials, never the AWS settings in your shell. Compose may warn that `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` are not set; you can ignore that here.
 

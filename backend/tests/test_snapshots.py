@@ -16,7 +16,14 @@ from werkzeug.serving import WSGIRequestHandler
 
 from lakescope import delta_reader, main, snapshots
 from lakescope.delta_reader import DeltaReader
-from lakescope.sample_data.tables import _append_orders, _table, break_checkpoint, upload, write_deltalake
+from lakescope.sample_data.tables import (
+    _append_orders,
+    _table,
+    break_checkpoint,
+    remove_commit_info,
+    upload,
+    write_deltalake,
+)
 from lakescope.snapshots import Once, SharedList, SnapshotStore, parse_max_tables
 
 ENDPOINTS = ["info", "history", "schema", "files", "health"]
@@ -100,7 +107,7 @@ def test_a_page_view_reads_a_long_log_once(s3, client, tmp_path, requests, loads
         assert _versions(page) == (259, 259, 259)
         assert len(page["history"]) == 200
     assert loads == [path]
-    # delta-rs reads every commit twice to load the table, and once more for the history
+    # delta-rs reads every commit twice to load the table, and LakeScope once more for the history
     assert 3 * 260 <= len(requests) < 3.2 * 260
 
     requests.clear()
@@ -157,6 +164,37 @@ def test_new_commits_are_added_without_loading_again(client, table, loads, expir
     assert after["history"][2:] == before["history"]
     assert _paths(after) == _live_paths(folder)
     assert loads == [path]
+
+
+def test_a_new_commit_without_info_keeps_the_versions(client, table, loads, expired):
+    path, folder, publish = table
+    [before] = _view(client, path)
+    for i in (3, 4):
+        _append_orders(folder, i)
+    remove_commit_info(folder, 3)
+    publish()
+    expired()
+    [after] = _view(client, path)
+    assert [(c["version"], c["operation"]) for c in after["history"][:2]] == [(4, "WRITE"), (3, "UNKNOWN")]
+    assert after["history"][2:] == before["history"]
+    assert loads == [path]
+
+
+def test_a_commit_without_info_costs_no_more_requests(s3, client, tmp_path, requests):
+    counts = []
+    for name in ("all-info", "one-without"):
+        folder = tmp_path / name
+        _write_commits(folder, 0, 59)
+        DeltaTable(str(folder)).create_checkpoint()
+        if name == "one-without":
+            (folder / "_delta_log" / f"{30:020d}.json").write_text('{"txn": {"appId": "a", "version": 1}}')
+        upload(s3, folder, BUCKET, f"snapshots/{name}")
+        requests.clear()
+        [page] = _view(client, f"s3://{BUCKET}/snapshots/{name}")
+        assert [c["version"] for c in page["history"]] == list(range(59, -1, -1))
+        commits = Counter(r.split()[1] for r in requests if r.startswith("GET") and ".json" in r)
+        counts.append(sum(commits.values()))
+    assert counts == [60, 60]
 
 
 def test_an_unchanged_table_is_only_checked(client, requests, loads, expired):
@@ -267,11 +305,11 @@ def test_a_timeout_does_not_drop_the_loaded_table(client, loads, expired, monkey
 
 
 def test_a_timeout_while_reading_the_history_is_not_kept(client, loads, monkeypatch):
-    def time_out(self, limit=None):
-        raise RuntimeError("operation timed out")
+    def time_out(*args):
+        raise ReadTimeoutError(endpoint_url="http://s3")
 
     with monkeypatch.context() as m:
-        m.setattr(DeltaTable, "history", time_out)
+        m.setattr(DeltaReader, "_read_commit_info", time_out)
         assert client.get("/api/history", params={"path": TABLE}).status_code == 504
     assert client.get("/api/history", params={"path": TABLE}).status_code == 200
     assert loads == [TABLE, TABLE]
@@ -299,27 +337,15 @@ def test_a_failed_load_is_shared_but_not_kept(client, monkeypatch):
 
 
 def test_a_failed_history_does_not_affect_other_panels_and_is_retried(client, monkeypatch, loads):
-    def fail(self, limit=None):
+    def fail(*args):
         raise RuntimeError("secret detail")
 
     with monkeypatch.context() as m:
-        m.setattr(DeltaTable, "history", fail)
+        m.setattr(DeltaReader, "_read_commit_info", fail)
         assert client.get("/api/info", params={"path": TABLE}).status_code == 200
         assert client.get("/api/history", params={"path": TABLE}).status_code == 500
     assert client.get("/api/history", params={"path": TABLE}).status_code == 200
     assert loads == [TABLE, TABLE]
-
-
-def test_history_falls_back_to_the_log_of_the_same_version(client, monkeypatch):
-    expected = client.get("/api/history", params={"path": TABLE}).json()
-    main.SNAPSHOTS.clear()
-
-    def fail(self, limit=None):
-        raise RuntimeError("error decoding response body")
-
-    monkeypatch.setattr(DeltaTable, "history", fail)
-    assert client.get("/api/history", params={"path": TABLE}).json() == expected
-    assert client.get("/api/health", params={"path": TABLE}).json()["last_optimize"]["version"] == 10
 
 
 def test_a_repaired_checkpoint_is_noticed(s3, client, tmp_path, expired):

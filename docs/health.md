@@ -19,7 +19,7 @@ The health panel and `/api/health` check each table against five rules. They use
 The target size is the table's `delta.targetFileSize`, or 128 MB. The retention period is its `delta.deletedFileRetentionDuration`, or 7 days. The limits are starting values based on judgement, not measurements; they are constants at the top of `backend/lakescope/findings.py`. The partition rules do not apply to unpartitioned tables, which includes tables with liquid clustering.
 
 - `findings` lists the problems. Each has an `id`, a `severity` (`warning` or `info`), a `title`, an `explanation` with the numbers, and a `command`, which is `null` if there is none.
-- `not_evaluated` lists the rules that lacked data, each with an `id`, a `title` and a `reason`. The first three rules need file sizes, which are missing in [fallback mode](#large-tables). The VACUUM rule needs the history since the last VACUUM, or since version 0 if there is none; older log files may have been cleaned up.
+- `not_evaluated` lists the rules that lacked data, each with an `id`, a `title` and a `reason`. The first three rules need file sizes, which are missing in [fallback mode](#large-tables). The VACUUM rule needs the history since the last VACUUM, or since version 0 if there is none, and [commits without information](api.md#commits-without-information) can leave it undecided; older log files may have been cleaned up.
 
 The panel says "No problems found" only if every rule was evaluated.
 
