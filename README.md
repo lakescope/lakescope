@@ -300,9 +300,10 @@ Claude also reviews every push to a pull request that is not a draft, using the 
 ## Releasing
 
 1. Set the new version in `backend/pyproject.toml`, `backend/lakescope/__init__.py` and `frontend/package.json`, run `uv lock` in `backend/`, and merge that.
-2. Publish a GitHub release whose tag is exactly that version, such as `0.2.0`.
+2. Check that the macOS jobs of the latest [Tests run on `main`](https://github.com/lakescope/lakescope/actions/workflows/tests.yml?query=branch%3Amain) passed. The release does not repeat them, because GitHub is often short of macOS machines.
+3. Publish a GitHub release whose tag is exactly that version, such as `0.2.0`.
 
-The [Release workflow](.github/workflows/release.yml) then builds and tests the package and publishes it to PyPI. PyPI trusts that workflow directly, so no token is stored. This needs a one-time setup by an owner:
+The [Release workflow](.github/workflows/release.yml) then builds the package, tests it on Linux and Windows, and publishes it to PyPI. PyPI trusts that workflow directly, so no token is stored. This needs a one-time setup by an owner:
 
 1. On [PyPI](https://pypi.org/manage/account/publishing/), add a pending publisher for GitHub: project `lakescope`, owner `lakescope`, repository `lakescope`, workflow `release.yml`, environment `pypi`.
 2. In the repository settings on GitHub, create the environment `pypi` and add yourself as a required reviewer, so that every upload waits for approval.
