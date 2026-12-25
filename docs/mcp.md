@@ -35,21 +35,29 @@ claude mcp add orders -e AWS_PROFILE=my-profile -- lakescope mcp s3://bucket/ord
 
 ### Claude Desktop
 
-Open **Settings → Developer → Edit Config**, add the server to `claude_desktop_config.json`, and restart Claude Desktop:
+[![Setting up LakeScope in Claude Desktop: finding the path of the command, adding the server to the config file, seeing it run, and asking when a table was last compacted](mcp-claude-desktop.gif)](mcp-claude-desktop.mp4)
 
-```json
-{
-  "mcpServers": {
-    "orders": {
-      "command": "/full/path/to/lakescope",
-      "args": ["mcp", "s3://bucket/orders"],
-      "env": { "AWS_PROFILE": "my-profile" }
-    }
-  }
-}
-```
+*45-second setup with the sample table. Click it for the [full-quality video](mcp-claude-desktop.mp4).*
 
-Leave out `env` for a local table. `which lakescope` (on Windows, `where lakescope`) prints the full path of the command. Apps that are not started from a terminal often do not find it without.
+1. Find the full path of the command with `which lakescope` (on Windows, `where lakescope`). Apps that are not started from a terminal often do not find it without.
+2. Open **Settings → Desktop app**, click **Manage** next to **Extensions**, and then **Edit config** under **Local MCP servers**. In older versions, **Edit Config** is under **Settings → Developer**.
+3. Add the server to `claude_desktop_config.json`. The file can also hold settings of the app and other servers. Keep them, and add only `orders` if there already is an `mcpServers`:
+
+   ```json
+   {
+     "mcpServers": {
+       "orders": {
+         "command": "/full/path/to/lakescope",
+         "args": ["mcp", "s3://bucket/orders"],
+         "env": { "AWS_PROFILE": "my-profile" }
+       }
+     }
+   }
+   ```
+
+   Leave out `env` for a local table and for `demo`.
+4. Quit Claude Desktop, not only its window, and open it again. **Local MCP servers** now shows the server as **Running**.
+5. Ask a question in a new chat. Claude asks before it uses a tool, unless you have chosen to always allow it.
 
 ### Cursor
 
