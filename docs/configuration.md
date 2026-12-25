@@ -26,7 +26,7 @@ The panels of a page share one loaded copy of the table, so they show the same v
 - **For 5 seconds**, requests get the loaded copy as it is. Pressing refresh within that time can show the same data again, without a commit that was just added.
 - **After that**, the next request looks for new commits and reads only those. The whole table is loaded again if it was replaced, if the AWS credentials changed, or if the new commits cannot be added. A table whose checkpoint cannot be read is always loaded again.
 - **After 5 minutes** without use, the copy is removed from memory.
-- **Errors** are not kept: the next page view tries again.
+- **Errors** are not kept: the next page view tries again. If S3 does not answer, the loaded copy stays in memory but is not shown until LakeScope could check for new commits.
 
 A loaded table takes memory for each of its data files: about 150 MB for 100,000 files in one measurement, with statistics for 10 columns. For very large tables, lower `MAX_CACHED_TABLES`. With `0`, every panel loads the table for itself, which needs more requests, and more memory while a page loads.
 

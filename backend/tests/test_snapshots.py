@@ -7,6 +7,7 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
+from botocore.exceptions import ReadTimeoutError
 from conftest import BROKEN_CHECKPOINT_TABLE, BUCKET, TABLE
 from deltalake import DeltaTable
 from fastapi.testclient import TestClient
@@ -216,6 +217,63 @@ def test_new_credentials_load_the_table_again(client, loads, expired, monkeypatc
     monkeypatch.setenv("AWS_SESSION_TOKEN", "renewed")
     expired()
     assert client.get("/api/info", params={"path": TABLE}).status_code == 200
+    assert loads == [TABLE, TABLE]
+
+
+@pytest.fixture
+def aws_files(monkeypatch, tmp_path):
+    """Credentials from a profile instead of the environment. Returns the credentials file."""
+    for name in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"):
+        monkeypatch.delenv(name)
+    credentials, config = tmp_path / "credentials", tmp_path / "config"
+    credentials.write_text("[base]\naws_access_key_id = testing\naws_secret_access_key = testing\n")
+    config.write_text("[profile reader]\nrole_arn = arn:aws:iam::123456789012:role/reader\nsource_profile = base\nregion = us-east-1\n")
+    monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(credentials))
+    monkeypatch.setenv("AWS_CONFIG_FILE", str(config))
+    return credentials
+
+
+@pytest.mark.parametrize("profile", ["base", "reader"])
+def test_a_profile_does_not_load_an_unchanged_table_again(client, aws_files, loads, expired, monkeypatch, profile):
+    """Including a role, for which every new session would get other temporary credentials."""
+    monkeypatch.setattr(main, "AWS_PROFILE", profile)
+    expired()
+    for _ in range(3):
+        assert client.get("/api/info", params={"path": TABLE}).status_code == 200
+    assert loads == [TABLE]
+
+
+def test_edited_aws_files_are_noticed(aws_files):
+    def key():
+        return delta_reader._resolve_storage_options("base", "us-east-1")["AWS_ACCESS_KEY_ID"]
+
+    assert key() == "testing"
+    aws_files.write_text("[base]\naws_access_key_id = renewed\naws_secret_access_key = testing\n")
+    assert key() == "renewed"
+
+
+@pytest.mark.parametrize("endpoint, method", [("info", "_list_commits"), ("health", "_list_checkpoints")])
+def test_a_timeout_does_not_drop_the_loaded_table(client, loads, expired, monkeypatch, endpoint, method):
+    def time_out(*args):
+        raise ReadTimeoutError(endpoint_url="http://s3")
+
+    _view(client, TABLE)
+    expired()
+    with monkeypatch.context() as m:
+        m.setattr(DeltaReader, method, time_out)
+        assert client.get(f"/api/{endpoint}", params={"path": TABLE}).status_code == 504
+    _view(client, TABLE)
+    assert loads == [TABLE]
+
+
+def test_a_timeout_while_reading_the_history_is_not_kept(client, loads, monkeypatch):
+    def time_out(self, limit=None):
+        raise RuntimeError("operation timed out")
+
+    with monkeypatch.context() as m:
+        m.setattr(DeltaTable, "history", time_out)
+        assert client.get("/api/history", params={"path": TABLE}).status_code == 504
+    assert client.get("/api/history", params={"path": TABLE}).status_code == 200
     assert loads == [TABLE, TABLE]
 
 

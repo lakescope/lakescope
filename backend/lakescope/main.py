@@ -40,7 +40,7 @@ ALLOWED_HOSTS = ["localhost", "127.0.0.1"] + [
 ]
 
 # Loaded tables, shared by the requests of a page view
-SNAPSHOTS = SnapshotStore(parse_max_tables(os.getenv("MAX_CACHED_TABLES")))
+SNAPSHOTS = SnapshotStore(parse_max_tables(os.getenv("MAX_CACHED_TABLES")), is_temporary=is_s3_unreachable)
 
 # The only local folder that requests may read, with symlinks resolved. None means S3 only.
 # There is no environment variable for it on purpose: only the command line (cli.py) sets it.

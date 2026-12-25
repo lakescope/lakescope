@@ -17,7 +17,7 @@ from typing import Any, Optional
 import logging
 
 from lakescope import findings
-from lakescope.local_paths import LocalLogClient, is_local
+from lakescope.local_paths import LocalLogClient, file_tag, is_local
 from lakescope.snapshots import Once, SharedList, SnapshotStore
 
 log = logging.getLogger("delta_reader")
@@ -75,6 +75,32 @@ class NoCredentials(Exception):
     """The AWS credential chain found nothing. The message is safe to return to clients."""
 
 
+_sessions: dict[Optional[str], tuple[tuple, boto3.Session]] = {}
+_sessions_lock = threading.Lock()
+
+
+def _profile_credentials(profile: Optional[str]):
+    """The credentials of a profile, or None if there are none.
+
+    The session is kept, because a new one gets new temporary credentials for a role every time. It renews
+    them itself when they expire. It does not notice edits to the AWS files, so those lead to a new session.
+    """
+    files = [os.path.expanduser(os.getenv(name) or default) for name, default in (
+        ("AWS_SHARED_CREDENTIALS_FILE", "~/.aws/credentials"), ("AWS_CONFIG_FILE", "~/.aws/config"),
+    )]
+    state = tuple((path, file_tag(path)) for path in files)
+    with _sessions_lock:
+        kept_state, session = _sessions.get(profile, (None, None))
+        if session is None or kept_state != state:
+            session = boto3.Session(profile_name=profile) if profile else boto3.Session()
+        creds = session.get_credentials()
+        if creds is None:
+            _sessions.pop(profile, None)  # look again next time
+            return None
+        _sessions[profile] = (state, session)
+        return creds.get_frozen_credentials()
+
+
 def _resolve_storage_options(profile: Optional[str], region: str) -> dict:
     access_key = os.getenv("AWS_ACCESS_KEY_ID")
     secret_key = os.getenv("AWS_SECRET_ACCESS_KEY")
@@ -92,17 +118,12 @@ def _resolve_storage_options(profile: Optional[str], region: str) -> dict:
         return opts
 
     log.info("Resolving credentials via boto3 profile: %s", profile)
-    kwargs = {}
-    if profile:
-        kwargs["profile_name"] = profile
-    session = boto3.Session(**kwargs)
-    creds = session.get_credentials()
-    if creds is None:
+    frozen = _profile_credentials(profile)
+    if frozen is None:
         raise NoCredentials(
             "No AWS credentials found. Set AWS_PROFILE, or AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY, "
             "and start LakeScope again"
         )
-    frozen = creds.get_frozen_credentials()
     opts = {
         "AWS_ACCESS_KEY_ID": frozen.access_key,
         "AWS_SECRET_ACCESS_KEY": frozen.secret_key,
@@ -413,8 +434,11 @@ class DeltaReader:
             yield snapshot
         except CommitTooLarge:
             raise  # loading again would not help
-        except BaseException:
-            self._discard(snapshot)
+        except BaseException as e:
+            # A timeout says nothing about the loaded table, unless its history is now incomplete
+            intact = isinstance(snapshot, TableSnapshot) and not snapshot.commits.failed
+            if not (intact and is_s3_unreachable(e)):
+                self._discard(snapshot)
             raise
 
     def _discard(self, snapshot: TableSnapshot | LogSnapshot) -> None:

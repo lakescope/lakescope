@@ -130,11 +130,11 @@ class LocalLogClient:
             keys = sorted(f"{Prefix}{e.name}" for e in entries if e.is_file())
         keys = [key for key in keys if key > StartAfter]
         yield {"Contents": [
-            {"Key": key, "ETag": _file_tag(key)} for key in keys[:(PaginationConfig or {}).get("MaxItems")]
+            {"Key": key, "ETag": file_tag(key)} for key in keys[:(PaginationConfig or {}).get("MaxItems")]
         ]}
 
 
-def _file_tag(path: str) -> str | None:
+def file_tag(path: str) -> str | None:
     """A value that changes when the file is replaced, like the ETag of an S3 object."""
     try:
         stat = os.stat(path)

@@ -86,6 +86,12 @@ class SharedList(Generic[T]):
                 raise
             return not self._finished
 
+    @property
+    def failed(self) -> bool:
+        """Whether reading stopped with an error, which every later caller gets too."""
+        with self._lock:
+            return self._error is not None
+
     def all_if_read(self) -> Optional[list[T]]:
         """Every item, or None if some have not been read yet."""
         with self._lock:
@@ -104,10 +110,12 @@ class SnapshotStore:
     """The most recently used snapshots by table path, at most max_tables of them.
 
     Callers must validate the path first: the store returns what it holds to anyone who asks.
+    is_temporary tells which errors say nothing about the snapshot held, such as a timeout.
     """
 
-    def __init__(self, max_tables: int):
+    def __init__(self, max_tables: int, is_temporary: Callable[[BaseException], bool] = lambda e: False):
         self.max_tables = max_tables
+        self._is_temporary = is_temporary
         self._lock = threading.Lock()  # never held while a table is read
         self._held: OrderedDict[str, _Held] = OrderedDict()  # least recently used first
         self._loading: dict[str, Future] = {}
@@ -117,7 +125,8 @@ class SnapshotStore:
         """Return the snapshot for key, calling load if there is none or it may be out of date.
 
         load gets the previous snapshot, or None, and returns that same one or a new one. Requests that
-        arrive while it runs wait for it and share its result or error. An error is not kept.
+        arrive while it runs wait for it and share its result or error. An error is not kept. After a temporary
+        one the previous snapshot stays, and the next request passes it to load again.
         """
         if self.max_tables <= 0:
             return load(None)
@@ -141,7 +150,8 @@ class SnapshotStore:
         except BaseException as e:  # panics in delta-rs are not an Exception
             with self._lock:
                 del self._loading[key]
-                self._held.pop(key, None)
+                if not self._is_temporary(e):
+                    self._held.pop(key, None)
             loading.set_exception(e)
             raise
         with self._lock:
