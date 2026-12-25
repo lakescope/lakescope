@@ -34,7 +34,7 @@ The code review checks pull requests against these rules.
 
 - A bug fix needs a test that fails without the fix. Changed UI behavior needs an end-to-end test.
 - Tests must not need AWS or the internet.
-- Document new or changed environment variables, endpoints, response fields and command-line options in the README.
+- Document new or changed environment variables, endpoints, response fields and command-line options in the README or the page in `docs/` that covers them.
 
 ### Dependencies
 
