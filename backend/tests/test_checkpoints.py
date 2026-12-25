@@ -5,7 +5,7 @@ import pytest
 from botocore.exceptions import ClientError
 from conftest import BROKEN_CHECKPOINT_TABLE, BUCKET, TABLE
 from deltalake import DeltaTable
-from lakescope.sample_data.tables import break_checkpoint, upload
+from lakescope.sample_data.tables import break_checkpoint, build_orders, upload
 
 from lakescope import delta_reader
 from lakescope.delta_reader import DeltaReader
@@ -170,3 +170,19 @@ def test_fallback_finds_the_current_version_of_a_long_log(s3, monkeypatch):
                         lambda s3, from_version, max_results: asked.append(max_results) or [0])
     reader._current_version_from_s3(s3)
     assert asked == [delta_reader.MAX_LOG_OBJECTS]
+
+
+@pytest.mark.parametrize("size", [0, 3])
+def test_an_empty_or_cut_off_checkpoint_falls_back_to_the_log(s3, client, tmp_path, size):
+    build_orders(tmp_path)
+    [checkpoint] = (tmp_path / "_delta_log").glob("*.checkpoint.parquet")
+    checkpoint.write_bytes(checkpoint.read_bytes()[:size])
+    upload(s3, tmp_path, BUCKET, f"checkpoints/cut-{size}")
+    path = f"s3://{BUCKET}/checkpoints/cut-{size}"
+    for endpoint in ("info", "history", "schema", "files", "health"):
+        answer, expected = (client.get(f"/api/{endpoint}", params={"path": p}) for p in (path, BROKEN_CHECKPOINT_TABLE))
+        assert answer.status_code == 200, answer.text
+        if endpoint in ("schema", "files"):
+            assert answer.json() == expected.json()
+    info = client.get("/api/info", params={"path": path}).json()
+    assert (info["version"], info["num_files"], info["total_size_bytes"]) == (13, None, None)

@@ -10,9 +10,9 @@ from conftest import BUCKET
 NO_STATS = None
 
 
-def _add(i: int, num_records, deleted) -> dict:
+def _add(i: int, num_records, deleted, size=1000) -> dict:
     add = {
-        "path": f"part-{i}.parquet", "partitionValues": {}, "size": 1000,
+        "path": f"part-{i}.parquet", "partitionValues": {}, "size": size,
         "modificationTime": 0, "dataChange": True,
     }
     if num_records is not NO_STATS:
@@ -26,7 +26,7 @@ def _add(i: int, num_records, deleted) -> dict:
 
 
 def _put_table(s3, key: str, files: list, deletion_vectors: bool = True) -> str:
-    """Write commit 0 of a table with one (row count, deleted rows) entry per file."""
+    """Write commit 0 of a table with one (row count, deleted rows[, size]) entry per file."""
     features = ["deletionVectors"] if deletion_vectors else []
     schema = {"type": "struct", "fields": [{"name": "id", "type": "long", "nullable": True, "metadata": {}}]}
     actions = [
@@ -65,3 +65,14 @@ def test_total_rows(s3, client, name, files, deletion_vectors, expected):
 def test_num_records_stays_the_count_in_the_file(s3, client):
     path = _put_table(s3, "rows/files", [(100, 40)])
     assert client.get("/api/files", params={"path": path}).json()["files"][0]["num_records"] == 100
+
+
+@pytest.mark.parametrize("name, sizes, total, average", [
+    ("only-empty", [0], 0, 0),  # known, so not null
+    ("some-empty", [0, 1000], 1000, 500),
+    ("none", [], None, None),
+])
+def test_files_without_bytes_have_a_size(s3, client, name, sizes, total, average):
+    path = _put_table(s3, f"sizes/{name}", [(0, None, size) for size in sizes], False)
+    info = client.get("/api/info", params={"path": path}).json()
+    assert (info["num_files"], info["total_size_bytes"], info["avg_file_size_bytes"]) == (len(sizes), total, average)

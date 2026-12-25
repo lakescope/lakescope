@@ -203,3 +203,17 @@ def test_missing_aws_credentials_are_explained(local, monkeypatch, tmp_path):
     res = get(local, "info", "s3://lake/team/orders.delta")
     assert res.status_code == 500
     assert "No AWS credentials found" in res.json()["detail"]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Windows does not allow such names")
+def test_a_line_break_in_the_folder_name(tmp_path, local, monkeypatch):
+    folder = tmp_path.resolve() / "line\nbreak"
+    build_customers(tmp_path / "table")
+    (tmp_path / "table").rename(folder)  # delta-rs cannot write there either
+    monkeypatch.setattr(main, "LOCAL_ROOT", folder)
+    answers = {endpoint: get(local, endpoint, folder) for endpoint in TABLE_ENDPOINTS}
+    assert {name: answer.status_code for name, answer in answers.items()} == dict.fromkeys(TABLE_ENDPOINTS, 200)
+    assert (answers["info"].json()["version"], answers["info"].json()["num_files"]) == (0, None)
+    assert [c["name"] for c in answers["schema"].json()] == ["id", "name"]
+    assert [c["operation"] for c in answers["history"].json()] == ["WRITE"]
+    assert "path has an unusual character" in answers["files"].json()["error"]
