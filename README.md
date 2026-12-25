@@ -54,7 +54,7 @@ A Delta table's transaction log records everything that happened to it, but as r
 | Question | Where to look |
 |---|---|
 | Why are queries on this table getting slower? | The health panel [explains problems](docs/health.md#health-findings) such as small files, and suggests a fix |
-| Rows are missing. What happened? | Filter the timeline to deletes to see when it ran, which job or user ran it, and its predicate |
+| Rows are missing. What happened? | Filter the timeline to deletes to see when each ran and the user, note or engine recorded in the log. Select one to see its predicate |
 | Is maintenance actually running? | The health panel shows the last OPTIMIZE and checkpoint, and the last VACUUM [if the writer logged it](docs/health.md#vacuum-in-the-health-panel) |
 | Is the data fresh? | The freshness card shows the time since the last data change |
 | What does the table look like now? | The schema panel lists columns with their types, comments and generated-column expressions, and marks partition and NOT NULL columns |
