@@ -18,6 +18,13 @@ uvx lakescope ./my_table              # a table on disk
 uvx lakescope s3://bucket/my_table    # a table on S3
 ```
 
+With Python 3.12 or newer, you can also install it with pip and leave out `uvx`:
+
+```bash
+pip install lakescope
+lakescope demo
+```
+
 - **Local tables**: give the folder that contains `_delta_log`. LakeScope reads only inside that folder; paths and symlinks that lead out of it are refused.
 - **S3 tables**: credentials come from the usual places, such as environment variables, `AWS_PROFILE` or `~/.aws`. They need **s3:GetObject** and **s3:ListBucket** on the bucket.
 - **Network**: LakeScope listens on `127.0.0.1` only, so other computers cannot reach it.
