@@ -1,5 +1,5 @@
 # Runs LakeScope against a local S3 emulator with sample tables. No AWS account needed.
-# Use it together with docker-compose.yml; see "Run Docker without AWS" in the README.
+# Use it together with docker-compose.yml; see "Run Docker without AWS" in docs/docker.md.
 
 # Fixed dummy values, so AWS settings in your shell are never used
 x-local-aws: &local-aws

@@ -8,6 +8,6 @@ if [ -d artifacts/test-results ]; then
 fi
 # The folder in the repository holds a .gitkeep. Without it, Docker has mounted an empty folder of its own.
 if [ "$status" -ne 0 ] && [ ! -e artifacts/.gitkeep ]; then
-  echo "Warning: this clone is not shared with the Docker VM, so screenshots and traces are not saved to e2e/artifacts/. See Troubleshooting in the README." >&2
+  echo "Warning: this clone is not shared with the Docker VM, so screenshots and traces are not saved to e2e/artifacts/. See Troubleshooting in docs/docker.md." >&2
 fi
 exit $status

@@ -1,6 +1,6 @@
 # Publishes the lakescope package to PyPI when a GitHub release is published.
 # PyPI trusts this workflow directly (trusted publishing), so there is no token to store.
-# The one-time setup is described in "Releasing" in the README.
+# The one-time setup is described in "Releasing" in docs/development.md.
 name: Release
 
 on:

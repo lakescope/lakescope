@@ -1,0 +1,41 @@
+# HTTP API
+
+The endpoints that the LakeScope UI uses.
+
+[Back to the README](../README.md)
+
+## API
+
+The examples use S3. If LakeScope was started on a local folder, `path` and `prefix` can also be an absolute path inside it, and an empty `prefix` stands for the folder itself.
+
+| Endpoint | Description |
+|---|---|
+| `GET /api/info?path=s3://…` | Table metadata, version, file count, size. `total_rows` excludes rows deleted through deletion vectors, and is `null` if any live file has no row count in its statistics |
+| `GET /api/history?path=s3://…&limit=N` | Commit history (newest first); `N` is 1–1000, default 100 |
+| `GET /api/schema?path=s3://…` | Current schema fields; see [Column types](#column-types) |
+| `GET /api/files?path=s3://…` | Active files + size-bucket distribution; `num_records` counts every row stored in the file, including those a deletion vector marks as deleted |
+| `GET /api/health?path=s3://…` | Vacuum, optimize, checkpoint status (searches the newest 1000 commits). `last_vacuum` is `null` if [no VACUUM is in the log](health.md#vacuum-in-the-health-panel). `findings` and `not_evaluated` are described under [Health findings](health.md#health-findings) |
+| `GET /api/browse?prefix=s3://…` | List folders (`dirs`) and Delta tables (`tables`) under a prefix; see [Browsing](#browsing) |
+
+### Column types
+
+`/api/schema` returns each column's `type` as compact text, using Delta's own type names (`long`, not Spark SQL's `bigint`):
+
+```json
+{
+  "name": "address",
+  "type": "struct<city:string,zip:string not null>",
+  "nullable": true,
+  "metadata": {"comment": "Where the order goes"},
+  "generated_expression": null
+}
+```
+
+Other examples are `decimal(18,2)`, `array<string>` and `map<string,long>`. Nested field names with special characters are quoted with backticks. A type LakeScope does not know is returned as it is in the table's schema.
+
+### Browsing
+
+A folder is a Delta table if it contains files under `_delta_log/`; its name does not matter. A folder that LakeScope is not allowed to check is listed as a plain folder, and the backend log says so.
+
+- `is_table` is `true` if the prefix itself is a table. The browser then offers to load it.
+- `truncated` is `true` if the list is incomplete. One request returns at most 1,000 folders and reads at most 10 listing pages (10,000 files and folders). Use a more specific prefix to see the rest.
