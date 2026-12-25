@@ -210,7 +210,6 @@ def _table_info(reader: DeltaReader, args: _NoArguments) -> dict:
     notes += _size_notes(info)
     if info["num_files"] and info["total_rows"] is None:
         notes.append("The number of rows is unknown, because not every file has a row count in its statistics.")
-    # The fallback leaves out a commit that does not describe itself
     last = newest[0] if newest and newest[0]["version"] == version else None
     if last is None or _time(_timestamp(last)) is None:
         notes.append("The details of the newest commit could not be read, so the time of the last change is unknown.")
@@ -303,7 +302,7 @@ def _history(reader: DeltaReader, args: _HistoryArguments) -> dict:
         # comes from the clock of its writer, so it need not grow with the version
         if version - oldest + 1 < wanted:
             notes.append(f"The details that could be read start at version {oldest}. Older commits are no longer in "
-                         "the log or do not describe themselves, so nothing is known about them.")
+                         "the log, so nothing is known about them.")
         elif since is not None and oldest_time is not None and oldest_time < since:
             notes.append(f"Only the newest {wanted:,} commits were searched, back to version {oldest}, which is from "
                          f"before the period. One of the {oldest:,} older commits can only be in the period if the "
@@ -391,6 +390,9 @@ def _health(reader: DeltaReader, args: _NoArguments) -> dict:
         notes.append(f"Only the newest {health['commits_searched']:,} commits were searched.")
     if health["commits_skipped"]:
         notes.append(f"{health['commits_skipped']} commits have a log file that is too large to read. They were skipped.")
+    if health["commits_without_info"]:
+        notes.append(f"{health['commits_without_info']} commits do not say what they did. Any of them may be a later "
+                     "VACUUM, OPTIMIZE or schema change than the ones in this answer.")
     if health["last_vacuum"] is None:
         notes.append("No VACUUM is in the commits that were searched. One may still have run: Spark usually does not "
                      "log VACUUM on S3.")
@@ -423,6 +425,7 @@ def _health(reader: DeltaReader, args: _NoArguments) -> dict:
         "last_schema_change": event(health["last_schema_change"]),
         "commit_search_limit": health["commits_searched"],
         "commits_skipped": health["commits_skipped"],
+        "commits_without_info": health["commits_without_info"],
         "notes": notes,
     }
 

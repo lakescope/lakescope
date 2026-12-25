@@ -1,4 +1,5 @@
 """The sample Delta tables, shared by `lakescope demo`, the backend tests and the local Compose setup."""
+import json
 import shutil
 from pathlib import Path
 
@@ -13,7 +14,9 @@ CUSTOMERS_KEY = "raw/customers"  # no .delta suffix, which is only a convention
 NO_VACUUM_BROKEN_KEY = "test/no-vacuum-broken.delta"
 TYPES_KEY = "test/types.delta"
 SMALL_FILES_KEY = "test/small-files.delta"
-KEYS = (ORDERS_KEY, BROKEN_KEY, CUSTOMERS_KEY, NO_VACUUM_BROKEN_KEY, TYPES_KEY, SMALL_FILES_KEY)
+NO_COMMIT_INFO_KEY = "test/no-commit-info.delta"
+KEYS = (ORDERS_KEY, BROKEN_KEY, CUSTOMERS_KEY, NO_VACUUM_BROKEN_KEY, TYPES_KEY, SMALL_FILES_KEY,
+        NO_COMMIT_INFO_KEY)
 
 
 def _table(**columns: list) -> Table:
@@ -87,6 +90,26 @@ def build_small_files(table: Path) -> None:
         write_deltalake(str(table), _table(id=[i]), mode="append", name="small-files")
 
 
+def build_no_commit_info(table: Path) -> None:
+    """Write a table to a local folder where version 4 has no commitInfo, which the Delta protocol allows.
+
+    Versions 0-2 are WRITE, 3 OPTIMIZE, 4 and 5 WRITE.
+    """
+    for i in range(6):
+        if i == 3:
+            DeltaTable(str(table)).optimize.compact()
+        else:
+            write_deltalake(str(table), _table(id=[i]), mode="append", name="no-commit-info")
+    remove_commit_info(table, 4)
+
+
+def remove_commit_info(table: Path, version: int) -> None:
+    """Take the commitInfo out of a commit."""
+    commit = table / "_delta_log" / f"{version:020d}.json"
+    lines = commit.read_text(encoding="utf-8").splitlines()
+    commit.write_text("\n".join(line for line in lines if "commitInfo" not in json.loads(line)), encoding="utf-8")
+
+
 def break_checkpoint(table: Path) -> None:
     """Make the table's checkpoint unreadable, so LakeScope falls back to the JSON log."""
     checkpoints = list((table / "_delta_log").glob("*.checkpoint.parquet"))
@@ -118,6 +141,7 @@ def build_all(root: Path) -> None:
     break_checkpoint(root / NO_VACUUM_BROKEN_KEY)
     build_types(root / TYPES_KEY)
     build_small_files(root / SMALL_FILES_KEY)
+    build_no_commit_info(root / NO_COMMIT_INFO_KEY)
 
 
 def seed(s3, workdir: Path) -> None:

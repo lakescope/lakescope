@@ -7,11 +7,13 @@ export default function HealthPanel({ health, loading, error }) {
   if (error) return <div style={s.card}><div style={s.cardTitle}>◈ table health</div><div style={{ color: 'var(--red)', fontSize: 12 }}>⚠ {error}</div></div>
   if (!health) return null
 
-  const { last_vacuum, last_optimize, last_checkpoint_version, current_version, versions_since_checkpoint, checkpoint_interval, checkpoint_known, last_schema_change, commits_searched, commits_skipped } = health
+  const { last_vacuum, last_optimize, last_checkpoint_version, current_version, versions_since_checkpoint, checkpoint_interval, checkpoint_known, last_schema_change, commits_searched, commits_skipped, commits_without_info } = health
 
   // The backend searches only the newest commits, so "not found" is not always "never"
   const partialSearch = commits_searched != null && current_version >= commits_searched
-  const notFound = commits_skipped ? 'not found' : partialSearch ? `not in last ${commits_searched}` : 'never'
+  // Any of these commits may be the VACUUM or OPTIMIZE that was not found
+  const incomplete = commits_skipped > 0 || commits_without_info > 0
+  const notFound = incomplete ? 'not found' : partialSearch ? `not in last ${commits_searched}` : 'never'
 
   const noCheckpoint = checkpoint_known && last_checkpoint_version == null
   const checkpointLag = checkpoint_known && versions_since_checkpoint > checkpoint_interval
@@ -21,7 +23,7 @@ export default function HealthPanel({ health, loading, error }) {
     : noCheckpoint ? 'no checkpoint due yet'
     : 'checkpoints healthy'
   // Spark often leaves VACUUM out of the log, so a missing entry is not a problem to report
-  const [vacuumMissing, vacuumMissingLabel] = commits_skipped ? ['not found', 'vacuum not found']
+  const [vacuumMissing, vacuumMissingLabel] = incomplete ? ['not found', 'vacuum not found']
     : partialSearch ? [notFound, `no vacuum in last ${commits_searched} commits`]
     : ['not in log', 'no vacuum in log']
 
@@ -61,6 +63,12 @@ export default function HealthPanel({ health, loading, error }) {
       {commits_skipped > 0 && (
         <div style={{ fontSize: 11, color: 'var(--amber)', marginBottom: 8 }}>
           ⚑ {commits_skipped} commit{commits_skipped === 1 ? '' : 's'} too large to read, so results may be out of date
+        </div>
+      )}
+
+      {commits_without_info > 0 && (
+        <div style={{ fontSize: 11, color: 'var(--amber)', marginBottom: 8 }}>
+          ⚑ {commits_without_info} commit{commits_without_info === 1 ? ' does' : 's do'} not say what {commits_without_info === 1 ? 'it' : 'they'} did, so results may be out of date
         </div>
       )}
 

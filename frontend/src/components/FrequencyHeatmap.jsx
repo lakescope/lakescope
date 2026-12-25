@@ -184,9 +184,10 @@ export default function FrequencyHeatmap({ commits }) {
 export function freshnessInfo(history) {
   if (!history || !history.length) return null
   const dataOps = new Set(['WRITE', 'MERGE', 'DELETE', 'CREATE TABLE', 'CREATE OR REPLACE TABLE'])
-  // An unread commit may be the latest write; it has no timestamp, so no freshness is shown
-  const last = history.find(c => dataOps.has(c.operation) || c.operation === 'NOT READ') || history[0]
-  if (!last?.timestamp) return null
+  // A commit that was not read, or does not say what it did, may be the latest write. Then the freshness is unknown
+  const unknownOps = new Set(['NOT READ', 'UNKNOWN'])
+  const last = history.find(c => dataOps.has(c.operation) || unknownOps.has(c.operation)) || history[0]
+  if (!last?.timestamp || unknownOps.has(last.operation)) return null
   const ts = last.timestamp
   const diff = Date.now() - ts
   const days = Math.floor(diff / 86_400_000)

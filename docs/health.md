@@ -19,7 +19,7 @@ The health panel and `/api/health` check each table against five rules. They use
 The target size is the table's `delta.targetFileSize`, or 128 MB. The retention period is its `delta.deletedFileRetentionDuration`, or 7 days. The limits are starting values based on judgement, not measurements; they are constants at the top of `backend/lakescope/findings.py`. The partition rules do not apply to unpartitioned tables, which includes tables with liquid clustering.
 
 - `findings` lists the problems. Each has an `id`, a `severity` (`warning` or `info`), a `title`, an `explanation` with the numbers, and a `command`, which is `null` if there is none.
-- `not_evaluated` lists the rules that lacked data, each with an `id`, a `title` and a `reason`. The first three rules need file sizes, which are missing in [fallback mode](#large-tables). The VACUUM rule needs the history since the last VACUUM, or since version 0 if there is none; older log files may have been cleaned up.
+- `not_evaluated` lists the rules that lacked data, each with an `id`, a `title` and a `reason`. The first three rules need file sizes, which are missing in [fallback mode](#large-tables). The VACUUM rule needs the history since the last VACUUM, or since version 0 if there is none, and [commits without information](api.md#commits-without-information) can leave it undecided; older log files may have been cleaned up.
 
 The panel says "No problems found" only if every rule was evaluated.
 
@@ -50,4 +50,6 @@ Before turning the setting on, make sure that all writers to the table can safel
 
 ## Large tables
 
-For tables with very large checkpoint parquet files (tens of millions of active files), `deltalake` may fail to load the table due to an S3 byte-range response decoding issue. LakeScope automatically falls back to reading `_delta_log/*.json` files directly via boto3 — history, schema, and health keep working. File-count and size statistics are unavailable in fallback mode, and so are the [health rules](#health-findings) that need them, and commit files larger than 64 MiB are not read: history lists them as `NOT READ`, health reports how many it skipped (`commits_skipped`), and info and schema return an error if such a commit might hold newer metadata.
+For tables with very large checkpoint parquet files (tens of millions of active files), `deltalake` may fail to load the table due to an S3 byte-range response decoding issue. LakeScope automatically falls back to reading `_delta_log/*.json` files directly via boto3 — history, schema, and health keep working. File-count and size statistics are unavailable in fallback mode, and so are the [health rules](#health-findings) that need them.
+
+At most 64 MiB of a commit file is read. If that is not enough to find out what the commit did, history lists it as `NOT READ` and health counts it in `commits_skipped`. In fallback mode, larger files are not read at all, and info and schema return an error if such a commit might hold newer metadata.

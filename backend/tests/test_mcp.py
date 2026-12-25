@@ -22,12 +22,15 @@ from test_snapshots import loads  # noqa: F401 (a fixture)
 
 from lakescope import findings, logs, main, mcp_server
 from lakescope.sample_data.tables import (
+    NO_COMMIT_INFO_KEY,
     TYPES_KEY,
     _table,
     break_checkpoint,
     build_customers,
+    build_no_commit_info,
     build_orders,
     build_small_files,
+    remove_commit_info,
     upload,
     write_deltalake,
 )
@@ -225,7 +228,10 @@ def test_stopping_the_server_removes_the_demo_table(tmp_path, number):
 # --- The same answers as the HTTP API ------------------------------------------------------------
 
 
-@pytest.mark.parametrize("path", [TABLE, BROKEN_CHECKPOINT_TABLE, f"s3://{BUCKET}/{TYPES_KEY}", "local", "local broken"])
+@pytest.mark.parametrize("path", [
+    TABLE, BROKEN_CHECKPOINT_TABLE, f"s3://{BUCKET}/{TYPES_KEY}", f"s3://{BUCKET}/{NO_COMMIT_INFO_KEY}", "local",
+    "local broken",
+])
 def test_the_answers_match_the_http_api(client, local, tmp_path, path):
     if path.startswith("local"):
         build_orders(tmp_path / "table")
@@ -273,7 +279,7 @@ def test_the_answers_match_the_http_api(client, local, tmp_path, path):
     http = api("health")
     health = _ask(path, "table_health")
     for name in ("last_checkpoint_version", "versions_since_checkpoint", "checkpoint_interval", "not_evaluated",
-                 "commits_skipped"):
+                 "commits_skipped", "commits_without_info"):
         assert health[name] == http[name]
     assert [f["id"] for f in health["findings"]] == [f["id"] for f in http["findings"]]
     for name in ("last_vacuum", "last_optimize", "last_schema_change"):
@@ -644,6 +650,29 @@ def test_a_log_that_was_cleaned_up(local, tmp_path, broken):
         assert schema["columns"] is None and schema["complete"] is False
     else:
         assert _ask(path, "table_info")["partition_columns"] == metadata["metaData"]["partitionColumns"]
+
+
+@pytest.mark.parametrize("broken", [False, True])
+def test_commits_that_do_not_say_what_they_did(local, tmp_path, broken):
+    folder = tmp_path / "table"
+    build_no_commit_info(folder)  # version 4 has no commitInfo
+    remove_commit_info(folder, 5)
+    if broken:
+        DeltaTable(str(folder)).create_checkpoint()
+        break_checkpoint(folder)
+    path = local()
+    history = _ask(path, "table_history")
+    assert [(c["version"], c["operation"]) for c in history["commits"]] == [
+        (5, "UNKNOWN"), (4, "UNKNOWN"), (3, "OPTIMIZE"), (2, "WRITE"), (1, "WRITE"), (0, "WRITE")]
+    optimize = _ask(path, "table_history", operation="OPTIMIZE")
+    assert [c["version"] for c in optimize["commits"]] == [3] and optimize["complete"] is False
+    assert "2 commits could not be compared with the filter" in optimize["notes"][0]
+    info = _ask(path, "table_info")
+    assert info["last_commit"] == {"version": 5, "time": None, "operation": "UNKNOWN"}
+    assert any("time of the last change is unknown" in note for note in info["notes"])
+    health = _ask(path, "table_health")
+    assert health["last_optimize"]["version"] == 3 and health["commits_without_info"] == 2
+    assert any("2 commits do not say what they did" in note for note in health["notes"])
 
 
 def test_commits_that_are_too_large_to_read(monkeypatch):

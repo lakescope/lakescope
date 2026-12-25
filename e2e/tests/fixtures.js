@@ -7,6 +7,7 @@ export const CUSTOMERS = 's3://lake/raw/customers' // no VACUUM in its log
 export const NO_VACUUM_BROKEN = 's3://lake/test/no-vacuum-broken.delta'
 export const TYPES = 's3://lake/test/types.delta' // nested, decimal, required, generated and commented columns
 export const SMALL_FILES = 's3://lake/test/small-files.delta' // 12 files that OPTIMIZE could merge
+export const NO_COMMIT_INFO = 's3://lake/test/no-commit-info.delta' // v4 of 0 to 5 has no commitInfo; v3 is OPTIMIZE
 export const MISSING = 's3://lake/team/missing.delta'
 export const LATEST = 13
 export const OPERATIONS = [
