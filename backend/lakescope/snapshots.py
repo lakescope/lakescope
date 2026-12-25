@@ -63,20 +63,28 @@ class SharedList(Generic[T]):
 
     def first(self, count: int) -> list[T]:
         count = min(count, self._limit)
-        while True:
-            # Released between items, so that a caller who needs few does not wait for one who needs many
-            with self._lock:
-                if len(self._items) >= count or self._finished:
-                    return self._items[:count]
-                if self._error is not None:
-                    raise self._error
-                try:
-                    self._items.append(next(self._source))
-                except StopIteration:
-                    self._finished = True
-                except BaseException as e:
-                    self._error = e
-                    raise
+        # One item at a time, so that a caller who needs few does not wait for one who needs many
+        for _ in range(count):
+            if not self._read_next(count):
+                break
+        with self._lock:
+            return self._items[:count]
+
+    def _read_next(self, count: int) -> bool:
+        """Read one more item, or return False if there are already count items or no more to read."""
+        with self._lock:
+            if len(self._items) >= count or self._finished:
+                return False
+            if self._error is not None:
+                raise self._error
+            try:
+                self._items.append(next(self._source))
+            except StopIteration:
+                self._finished = True
+            except BaseException as e:
+                self._error = e
+                raise
+            return not self._finished
 
     def all_if_read(self) -> Optional[list[T]]:
         """Every item, or None if some have not been read yet."""
