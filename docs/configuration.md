@@ -35,5 +35,5 @@ A loaded table takes memory for each of its data files: about 150 MB for 100,000
 - **Paths**: only `s3://` paths are accepted, including for `DELTA_TABLE_PATH`. Local paths and other schemes return 400. The one exception is a local folder named on the [command line](../README.md#quick-start): absolute paths inside it are accepted, and other local paths return 403. No environment variable turns this on. Set `ALLOWED_BUCKETS` to limit LakeScope to the buckets you name; other buckets return 403.
 - **Hosts**: the API answers only to the host names `localhost` and `127.0.0.1`, plus any in `ALLOWED_HOSTS`. If you serve LakeScope under another name, add it there.
 - **Cross-origin requests**: the API sends no CORS headers, so web pages on other origins cannot read it. Use the UI's own proxy.
-- **Errors**: unexpected failures return a generic message; details are in the backend log.
+- **Errors**: unexpected failures return a generic message; details are in the backend log. When S3 refuses a request, the log has the error code of S3 but not the rest of its answer, which can contain the session token.
 - **Timeouts**: if S3 cannot be reached or does not answer, requests normally return 504 within about 20 seconds.
