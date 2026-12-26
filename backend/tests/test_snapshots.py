@@ -8,7 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 from botocore.exceptions import ReadTimeoutError
-from conftest import BROKEN_CHECKPOINT_TABLE, BUCKET, TABLE, TABLE_ENDPOINTS, write_commits
+from conftest import BROKEN_CHECKPOINT_TABLE, BUCKET, TABLE, TABLE_ENDPOINTS, get_json, write_commits
 from deltalake import DeltaTable, write_deltalake
 from fastapi.testclient import TestClient
 from werkzeug.serving import WSGIRequestHandler
@@ -358,6 +358,41 @@ def test_fallback_panels_ignore_commits_that_land_meanwhile(s3, client, tmp_path
                   Body=json.dumps({"commitInfo": {"operation": "WRITE"}}).encode())
     assert [c["version"] for c in client.get("/api/history", params={"path": path}).json()] == [0]
     assert client.get("/api/health", params={"path": path}).json()["current_version"] == 0
+
+
+@pytest.mark.parametrize("order", [("info", "schema"), ("schema", "info")])
+def test_fallback_panels_ignore_a_schema_change_that_lands_during_the_load(client, table, monkeypatch, expired, order):
+    """The version and the metadata belong together, whichever of them is asked for first."""
+    path, folder, publish = table
+    DeltaTable(str(folder)).create_checkpoint()
+    break_checkpoint(folder)
+    publish()
+    original = DeltaReader._list_log_versions
+    landed = []
+
+    def list_versions(self, *args, **kwargs):
+        versions = original(self, *args, **kwargs)
+        if not landed:  # right after the first listing
+            landed.append(3)
+            schema = {"type": "struct", "fields": [{"name": "new", "type": "long", "nullable": True, "metadata": {}}]}
+            (folder / "_delta_log" / f"{3:020d}.json").write_text("\n".join(json.dumps(action) for action in [
+                {"commitInfo": {"timestamp": 3, "operation": "REPLACE COLUMNS"}},
+                {"metaData": {"id": "t", "format": {"provider": "parquet", "options": {}}, "createdTime": 0,
+                              "schemaString": json.dumps(schema), "partitionColumns": [], "configuration": {}}},
+            ]))
+            publish()
+        return versions
+
+    def view() -> tuple:
+        answers = {endpoint: get_json(client, endpoint, path) for endpoint in order}
+        info = answers["info"]
+        return info["version"], info["partition_columns"], [field["name"] for field in answers["schema"]]
+
+    monkeypatch.setattr(DeltaReader, "_list_log_versions", list_versions)
+    assert view() == (2, ["day"], ["id", "day"])
+    assert landed
+    expired()
+    assert view() == (3, [], ["new"])
 
 
 def test_a_disabled_store_loads_every_time(client, loads, monkeypatch):

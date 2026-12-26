@@ -388,8 +388,9 @@ class LogSnapshot:
 
     def versions(self, from_version: int, max_results: int) -> list[int]:
         """The commits in the log from from_version up to this snapshot's version."""
+        version = self.version  # before the listing, which can hold commits that landed since
         found = self._reader._list_log_versions(self.s3, from_version=from_version, max_results=max_results)
-        return [v for v in found if v <= self.version]
+        return [v for v in found if v <= version]
 
     def commit(self, version: int) -> "LogCommit":
         """What a commit says about itself and the table. Raises CommitTooLarge if it cannot be read."""
