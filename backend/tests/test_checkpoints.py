@@ -101,7 +101,7 @@ def _put_log(s3, key: str, checkpoint_files: list[str], pointer: str | None, com
 ])
 def test_checkpoint_files(s3, name, files, pointer, expected):
     reader = _put_log(s3, f"checkpoints/{name}", files, pointer)
-    health = reader._checkpoint_health(s3, 20, None)
+    health = reader._checkpoint_health(s3, 20, {})
     since = 21 if expected is None else 20 - expected
     assert _checkpoint(health) == (expected, since, 100, True)
 
@@ -112,7 +112,7 @@ def test_unknown_when_the_listing_limit_is_reached(s3, monkeypatch):
     assert reader._find_last_checkpoint(s3, 20) == (10, True)
     # The checkpoint at version 5 is found, but there may be newer ones
     monkeypatch.setattr(delta_reader, "MAX_LOG_OBJECTS", 8)
-    assert _checkpoint(reader._checkpoint_health(s3, 20, None)) == (None, None, 100, False)
+    assert _checkpoint(reader._checkpoint_health(s3, 20, {})) == (None, None, 100, False)
 
 
 def test_the_limit_covers_both_listings(s3, monkeypatch):
@@ -138,9 +138,9 @@ def test_fallback_finds_the_current_version_of_a_long_log(s3, monkeypatch):
     reader = DeltaReader(TABLE, None, "us-east-1")
     monkeypatch.setattr(reader, "_get_checkpoint_version", lambda s3: None)
     asked = []
-    monkeypatch.setattr(reader, "_list_log_versions",
-                        lambda s3, from_version, max_results: asked.append(max_results) or [0])
-    reader._current_version_from_s3(s3)
+    monkeypatch.setattr(reader, "_list_log",
+                        lambda s3, from_version, max_results: asked.append(max_results) or ({0: None}, True))
+    assert reader._current_version_from_s3(s3) == (0, True)
     assert asked == [delta_reader.MAX_LOG_OBJECTS]
 
 

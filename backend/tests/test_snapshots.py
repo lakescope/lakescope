@@ -367,11 +367,11 @@ def test_fallback_panels_ignore_a_schema_change_that_lands_during_the_load(clien
     DeltaTable(str(folder)).create_checkpoint()
     break_checkpoint(folder)
     publish()
-    original = DeltaReader._list_log_versions
+    original = DeltaReader._list_log
     landed = []
 
-    def list_versions(self, *args, **kwargs):
-        versions = original(self, *args, **kwargs)
+    def list_log(self, *args, **kwargs):
+        result = original(self, *args, **kwargs)
         if not landed:  # right after the first listing
             landed.append(3)
             schema = {"type": "struct", "fields": [{"name": "new", "type": "long", "nullable": True, "metadata": {}}]}
@@ -381,14 +381,16 @@ def test_fallback_panels_ignore_a_schema_change_that_lands_during_the_load(clien
                               "schemaString": json.dumps(schema), "partitionColumns": [], "configuration": {}}},
             ]))
             publish()
-        return versions
+        return result
 
     def view() -> tuple:
         answers = {endpoint: get_json(client, endpoint, path) for endpoint in order}
         info = answers["info"]
         return info["version"], info["partition_columns"], [field["name"] for field in answers["schema"]]
 
-    monkeypatch.setattr(DeltaReader, "_list_log_versions", list_versions)
+    # The load itself lists commits too, before the snapshot is made
+    monkeypatch.setattr(DeltaReader, "_commit_tags", lambda self: {})
+    monkeypatch.setattr(DeltaReader, "_list_log", list_log)
     assert view() == (2, ["day"], ["id", "day"])
     assert landed
     expired()

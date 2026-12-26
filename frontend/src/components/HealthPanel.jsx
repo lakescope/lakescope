@@ -1,5 +1,5 @@
 import React from 'react'
-import { s, Spinner, fmtTs } from './ui.jsx'
+import { s, Spinner, Warning, fmtTs } from './ui.jsx'
 import Findings from './Findings.jsx'
 
 const plural = (count, noun) => `${count} ${noun}${count === 1 ? '' : 's'}`
@@ -10,6 +10,13 @@ function describeCheckpoint(health) {
   if (!health.checkpoint_known) {
     return {
       value: 'unknown', sub: 'could not be determined', accent: 'var(--amber)', isOk: false, status: 'checkpoint unknown',
+    }
+  }
+  if (health.checkpoint_interval == null) {
+    return {
+      value: version == null ? 'none' : `v${version}`,
+      sub: version == null ? plural(since, 'commit') : `${plural(since, 'version')} ago`,
+      accent: 'var(--text)', isOk: false, status: 'checkpoint interval unknown',
     }
   }
   const isOk = since <= health.checkpoint_interval
@@ -81,6 +88,10 @@ export default function HealthPanel({ health, loading, error }) {
         </div>
       )}
 
+      {health.metadata_error && (
+        <Warning>{health.metadata_error}. The checkpoint interval and retention period are unknown.</Warning>
+      )}
+
       {commits_skipped > 0 && (
         <Warning>{plural(commits_skipped, 'commit')} too large to read, so results may be out of date</Warning>
       )}
@@ -128,10 +139,6 @@ function Panel({ children }) {
       {children}
     </div>
   )
-}
-
-function Warning({ children }) {
-  return <div style={{ fontSize: 11, color: 'var(--amber)', marginBottom: 8 }}>⚑ {children}</div>
 }
 
 function SmallMetric({ label, value, sub, accent }) {

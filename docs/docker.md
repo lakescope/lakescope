@@ -37,7 +37,7 @@ Use AWS credentials limited to read access on the buckets you want to inspect.
 
 ## Run Docker without AWS
 
-Starts LakeScope with a local S3 emulator ([moto](https://docs.getmoto.org/)) and six sample tables.
+Starts LakeScope with a local S3 emulator ([moto](https://docs.getmoto.org/)) and eight sample tables.
 
 You need Docker with Compose v2 **and a running Docker daemon** (for example Docker Desktop or Colima); the command-line client alone is not enough. You do not need an AWS account, Node.js or uv.
 
@@ -58,6 +58,7 @@ Open **http://localhost:3000** and paste one of the sample paths:
 | `s3://lake/test/types.delta` | An empty table with nested, decimal, generated and commented columns, for the schema panel |
 | `s3://lake/test/small-files.delta` | 12 small files, so the health panel suggests OPTIMIZE |
 | `s3://lake/test/no-commit-info.delta` | A table where commit 4 has no `commitInfo`, so it is shown as `UNKNOWN` |
+| `s3://lake/test/no-metadata-broken.delta` | The orders table with an unreadable checkpoint and without its old commits, so its schema and partition columns are unknown |
 
 This setup always uses fixed dummy credentials, never the AWS settings in your shell. Compose may warn that `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` are not set; you can ignore that here.
 

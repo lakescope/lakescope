@@ -97,7 +97,7 @@ def test_other_base_exceptions_are_not_swallowed():
         main._respond("Test", interrupt)
 
 
-def test_health_fallback_reads_only_the_newest_commits(client, monkeypatch):
+def test_health_fallback_searches_only_the_newest_commits(client, monkeypatch):
     read = []
     original = DeltaReader._read_log_json
 
@@ -109,8 +109,10 @@ def test_health_fallback_reads_only_the_newest_commits(client, monkeypatch):
     monkeypatch.setattr(delta_reader, "MAX_HEALTH_COMMITS", 2)
     res = client.get("/api/health", params={"path": BROKEN_CHECKPOINT_TABLE})
     assert res.status_code == 200
-    assert read == [13, 12, 0]  # commit 0 only for the table's checkpoint interval
+    # The older ones only for the table's checkpoint interval, which is in commit 0
+    assert sorted(read) == list(range(14))
     assert res.json()["commits_searched"] == 2
+    assert res.json()["last_optimize"] is None  # it is in commit 10
 
 
 def test_log_listing_is_capped(s3, monkeypatch):
@@ -123,11 +125,9 @@ def _mark_too_large(monkeypatch, *too_large):
     original = DeltaReader._read_log_json
 
     def read(self, s3, version):
-        if version not in too_large:
-            return original(self, s3, version)
-        with monkeypatch.context() as m:
-            m.setattr(delta_reader, "MAX_LOG_FILE_BYTES", 10)
-            return original(self, s3, version)
+        if version in too_large:
+            raise CommitTooLarge(version)  # not a lower limit, as other commits are read at the same time
+        return original(self, s3, version)
 
     monkeypatch.setattr(DeltaReader, "_read_log_json", read)
 
@@ -140,12 +140,14 @@ def test_oversized_log_file_is_not_treated_as_empty(s3, monkeypatch):
         reader._read_log_json(s3, 0)
 
 
-@pytest.mark.parametrize("endpoint", ["info", "schema"])
-def test_metadata_is_not_read_past_an_oversized_commit(client, monkeypatch, endpoint):
+def test_metadata_is_not_read_past_an_oversized_commit(client, monkeypatch):
     _mark_too_large(monkeypatch, 13)
-    res = client.get(f"/api/{endpoint}", params={"path": BROKEN_CHECKPOINT_TABLE})
+    res = client.get("/api/schema", params={"path": BROKEN_CHECKPOINT_TABLE})
     assert res.status_code == 500
     assert "Commit 13 is too large to read" in res.json()["detail"]
+    res = client.get("/api/info", params={"path": BROKEN_CHECKPOINT_TABLE})
+    assert res.status_code == 200
+    assert "Commit 13 is too large to read" in res.json()["metadata_error"]
 
 
 def test_oversized_commit_older_than_the_metadata_is_harmless(monkeypatch):
@@ -157,7 +159,7 @@ def test_oversized_commit_older_than_the_metadata_is_harmless(monkeypatch):
         return [{"metaData": {"id": version}}]
 
     monkeypatch.setattr(reader, "_get_checkpoint_version", lambda s3: None)
-    monkeypatch.setattr(reader, "_list_log_versions", lambda *a, **k: [0, 1, 2])
+    monkeypatch.setattr(reader, "_list_log", lambda *a, **k: ({0: None, 1: None, 2: None}, True))
     monkeypatch.setattr(reader, "_read_log_json", read)
     assert LogSnapshot(reader, RuntimeError()).metadata == {"id": 2}
 

@@ -72,7 +72,7 @@ def test_fallback_stops_when_s3_hangs_midway(client, hung_s3, monkeypatch):
         raise RuntimeError("parquet")
 
     monkeypatch.setattr(DeltaReader, "_load", unreadable)
-    monkeypatch.setattr(DeltaReader, "_current_version_from_s3", lambda self, s3: 4)
+    monkeypatch.setattr(DeltaReader, "_current_version_from_s3", lambda self, s3: (4, True))
     monkeypatch.setattr(DeltaReader, "_list_log_versions", lambda self, s3, **kwargs: [0, 1, 2, 3, 4])
     started = time.monotonic()
     assert _get(client, "history", BROKEN_CHECKPOINT_TABLE).status_code == 504

@@ -70,7 +70,7 @@ class TableState:
     partitions: Optional[list[Partition]]       # None if the file list could not be read
     commits: list[Commit]                       # newest first
     versions_since_checkpoint: Optional[int]    # None if unknown
-    checkpoint_interval: int
+    checkpoint_interval: Optional[int]          # None if unknown
     has_checkpoint: bool
     # Whether explanations may quote column names and partition values, which whoever writes the table chooses
     quote_table: bool = True
@@ -183,6 +183,8 @@ def _checkpoint_lag(state: TableState) -> Optional[dict]:
     since, interval = state.versions_since_checkpoint, state.checkpoint_interval
     if since is None:
         raise NotEvaluated("The last checkpoint could not be determined.")
+    if interval is None:
+        raise NotEvaluated("The table's checkpoint interval is unknown.")
     if since <= interval:
         return None
     done = (f"{since:,} commits have been made since the last checkpoint" if state.has_checkpoint

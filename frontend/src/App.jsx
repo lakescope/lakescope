@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react'
 import { api } from './api.js'
 import { filterCommits, freshnessInfo } from './commits.js'
-import { Metric, Spinner, ErrorBox, fmtBytes, fmtRows } from './components/ui.jsx'
+import { Metric, Spinner, ErrorBox, Warning, fmtBytes, fmtRows } from './components/ui.jsx'
 import PathBar from './components/PathBar.jsx'
 import CommitTimeline from './components/CommitTimeline.jsx'
 import { CommitDetail, SchemaPanel } from './components/DetailPanels.jsx'
@@ -217,6 +217,12 @@ export default function App() {
             <div style={{ marginBottom: 20 }}><Spinner /></div>
           )}
 
+          {info.data?.metadata_error && (
+            <div data-testid="metadata-unknown">
+              <Warning>{info.data.metadata_error}. The schema and partition columns are unknown.</Warning>
+            </div>
+          )}
+
           {/* Metrics — 4 cards; version/files/size are already in the sticky PathBar pills */}
           {hasData && (
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(160px, 1fr))', gap: 8, marginBottom: 20 }}>
@@ -231,7 +237,7 @@ export default function App() {
                 tooltip="Rows in the live files, without rows removed by deletion vectors. Shows — when it is unknown: at least one file has no row count in its statistics, or the file statistics could not be read." />
               <Metric
                 label="partitioned by"
-                value={info.data.partition_columns?.join(', ') || 'none'}
+                value={info.data.metadata_error ? 'unknown' : info.data.partition_columns?.join(', ') || 'none'}
                 tooltip="Columns used to physically partition data into subdirectories. Queries filtering on these columns skip irrelevant partitions entirely." />
               <Metric
                 label="data freshness"
@@ -278,6 +284,7 @@ export default function App() {
                     partitionColumns={info.data.partition_columns}
                     loading={schema.loading}
                     error={schema.error}
+                    unknown={info.data.metadata_error}
                   />
                 </div>
               </div>

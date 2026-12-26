@@ -139,6 +139,10 @@ export function ErrorBox({ msg }) {
   )
 }
 
+export function Warning({ children }) {
+  return <div style={{ fontSize: 11, color: 'var(--amber)', marginBottom: 8 }}>⚑ {children}</div>
+}
+
 export function fmtBytes(bytes) {
   if (bytes == null) return '—'
   const units = ['B', 'KB', 'MB', 'GB', 'TB']

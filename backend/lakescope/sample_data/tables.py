@@ -15,8 +15,9 @@ NO_VACUUM_BROKEN_KEY = "test/no-vacuum-broken.delta"
 TYPES_KEY = "test/types.delta"
 SMALL_FILES_KEY = "test/small-files.delta"
 NO_COMMIT_INFO_KEY = "test/no-commit-info.delta"
+NO_METADATA_BROKEN_KEY = "test/no-metadata-broken.delta"
 KEYS = (ORDERS_KEY, BROKEN_KEY, CUSTOMERS_KEY, NO_VACUUM_BROKEN_KEY, TYPES_KEY, SMALL_FILES_KEY,
-        NO_COMMIT_INFO_KEY)
+        NO_COMMIT_INFO_KEY, NO_METADATA_BROKEN_KEY)
 
 
 def _table(**columns: list) -> Table:
@@ -110,6 +111,12 @@ def remove_commit_info(table: Path, version: int) -> None:
     commit.write_text("\n".join(line for line in lines if "commitInfo" not in json.loads(line)), encoding="utf-8")
 
 
+def clean_up_log(table: Path, first: int) -> None:
+    """Delete the commits before version first, as writers do with old ones that a checkpoint covers."""
+    for version in range(first):
+        (table / "_delta_log" / f"{version:020d}.json").unlink()
+
+
 def break_checkpoint(table: Path) -> None:
     """Make the table's checkpoint unreadable, so LakeScope falls back to the JSON log."""
     checkpoints = list((table / "_delta_log").glob("*.checkpoint.parquet"))
@@ -142,6 +149,9 @@ def build_all(root: Path) -> None:
     build_types(root / TYPES_KEY)
     build_small_files(root / SMALL_FILES_KEY)
     build_no_commit_info(root / NO_COMMIT_INFO_KEY)
+    # The orders table without the commits before its unreadable checkpoint, so its metadata is unknown
+    shutil.copytree(root / BROKEN_KEY, root / NO_METADATA_BROKEN_KEY)
+    clean_up_log(root / NO_METADATA_BROKEN_KEY, 12)
 
 
 def seed(s3, workdir: Path) -> None:

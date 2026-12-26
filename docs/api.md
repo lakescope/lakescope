@@ -10,14 +10,25 @@ The examples use S3. If LakeScope was started on a local folder, `path` and `pre
 
 | Endpoint | Description |
 |---|---|
-| `GET /api/info?path=s3://…` | Table metadata, version, file count, size. `total_rows` excludes rows deleted through deletion vectors, and is `null` if any live file has no row count in its statistics |
+| `GET /api/info?path=s3://…` | Table metadata, version, file count, size. `metadata_error` says if the metadata is unknown; see [Unknown metadata](#unknown-metadata). `total_rows` excludes rows deleted through deletion vectors, and is `null` if any live file has no row count in its statistics |
 | `GET /api/history?path=s3://…&limit=N` | Commit history (newest first); `N` is 1–1000, default 100. A commit that does not say what it did is listed too; see [Commits without information](#commits-without-information) |
-| `GET /api/schema?path=s3://…` | Current schema fields; see [Column types](#column-types) |
+| `GET /api/schema?path=s3://…` | Current schema fields; see [Column types](#column-types). An error if they [cannot be determined](#unknown-metadata) |
 | `GET /api/files?path=s3://…` | Active files + size-bucket distribution; `num_records` counts every row stored in the file, including those a deletion vector marks as deleted |
 | `GET /api/health?path=s3://…` | Vacuum, optimize, checkpoint status (searches the newest 1000 commits). `last_vacuum` is `null` if [no VACUUM is in the log](health.md#vacuum-in-the-health-panel). `findings` and `not_evaluated` are described under [Health findings](health.md#health-findings) |
 | `GET /api/browse?prefix=s3://…` | List folders (`dirs`) and Delta tables (`tables`) under a prefix; see [Browsing](#browsing) |
 
 For up to 5 seconds, requests for the same table are answered from one loaded copy, so a commit can take that long to appear. See [Loaded tables](configuration.md#loaded-tables).
+
+### Unknown metadata
+
+If a table's checkpoint cannot be read, its schema, partition columns and properties come from the JSON log. [Large tables](health.md#large-tables) explains how they are found and when they cannot be. LakeScope then says so and never shows older ones as current:
+
+- `/api/info` returns the reason as text in `metadata_error`, and `null` for `name`, `partition_columns`, `created_time` and `configuration`. The version is still returned.
+- `/api/schema` returns status 500 with the same text in `detail`.
+- `/api/health` returns the same `metadata_error`, and `null` for `checkpoint_interval`. The rules that need the interval or the retention period are in `not_evaluated`.
+- `/api/history` and `/api/files` do not depend on it.
+
+`metadata_error` is `null` if the metadata is known.
 
 ### Commits without information
 

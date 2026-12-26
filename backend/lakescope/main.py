@@ -14,8 +14,8 @@ from fastapi.staticfiles import StaticFiles
 from lakescope import __version__, local_paths, logs
 from lakescope.delta_reader import (
     S3_CLIENT_CONFIG,
-    CommitTooLarge,
     DeltaReader,
+    MetadataUnknown,
     NoCredentials,
     is_failure,
     is_s3_unreachable,
@@ -87,7 +87,7 @@ def _respond(action: str, fn: Callable[[], T]) -> T:
         raise HTTPException(status_code=400, detail=str(e))
     except (BucketNotAllowed, PathNotAllowed) as e:
         raise HTTPException(status_code=403, detail=str(e))
-    except (CommitTooLarge, NoCredentials) as e:
+    except (MetadataUnknown, NoCredentials) as e:
         raise HTTPException(status_code=500, detail=str(e))
     except BaseException as e:
         if not is_failure(e):

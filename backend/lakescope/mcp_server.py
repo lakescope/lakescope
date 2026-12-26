@@ -201,12 +201,11 @@ def _table_info(reader: DeltaReader, args: _NoArguments) -> dict:
     with reader.one_version() as version:
         info = reader.get_info()
         newest = reader.get_history(limit=1)
-        # The JSON log can lack the metadata. The reader then returns empty lists
-        metadata_known = info["num_files"] is not None or bool(reader.get_schema())
+    metadata_known = info["metadata_error"] is None
     notes = []
     if not metadata_known:
-        notes.append("The table's metadata was not found in the log that could be read, so its partition columns and "
-                     "properties are unknown.")
+        notes.append(f"{info['metadata_error']}. The table's name, creation time, partition columns and properties are "
+                     "therefore unknown.")
     if info["num_files"] is None:
         notes.append("The list of the table's files could not be read. The file count, size, number of rows and table "
                      "comment are therefore unknown.")
@@ -216,10 +215,11 @@ def _table_info(reader: DeltaReader, args: _NoArguments) -> dict:
     last = newest[0] if newest and newest[0]["version"] == version else None
     if last is None or _time(_timestamp(last)) is None:
         notes.append("The details of the newest commit could not be read, so the time of the last change is unknown.")
-    properties = _fit_dict(info["configuration"])
-    if len(properties) < len(info["configuration"]):
-        notes.append(f"Only {len(properties)} of {len(info['configuration'])} table properties are included.")
-    partition_columns, left_out = _partition_columns(info["partition_columns"])
+    configuration = info["configuration"] or {}
+    properties = _fit_dict(configuration)
+    if len(properties) < len(configuration):
+        notes.append(f"Only {len(properties)} of {len(configuration)} table properties are included.")
+    partition_columns, left_out = _partition_columns(info["partition_columns"] or [])
     notes += left_out
     return {
         "path": info["path"],
@@ -350,11 +350,12 @@ def _history(reader: DeltaReader, args: _HistoryArguments) -> dict:
 
 def _schema(reader: DeltaReader, args: _SchemaArguments) -> dict:
     with reader.one_version() as version:
-        fields = reader.get_schema()
         info = reader.get_info()
+        fields = reader.get_schema() if info["metadata_error"] is None else []
     if not fields and info["num_files"] is None:
+        reason = info["metadata_error"] or "The columns could not be determined from the log that could be read"
         return {"table_version": version, "columns": None, "total_columns": None, "partition_columns": None,
-                "complete": False, "notes": ["The columns could not be determined from the log that could be read."]}
+                "complete": False, "notes": [f"{reason}."]}
     page = fields[args.offset:args.offset + MAX_COLUMNS]
     # Not the rest of the metadata: it can hold values from the table, such as the highest identity value
     columns = _fit([{
@@ -405,6 +406,9 @@ def _file_sizes(reader: DeltaReader, args: _NoArguments) -> dict:
 
 def _health_notes(health: dict) -> list[str]:
     notes = []
+    if health["metadata_error"]:
+        notes.append(f"{health['metadata_error']}. The table's checkpoint interval and retention period are therefore "
+                     "unknown.")
     if health["not_evaluated"]:
         notes.append("Some checks could not be done; see not_evaluated. No finding does not mean no problem there.")
     if health["current_version"] >= health["commits_searched"]:

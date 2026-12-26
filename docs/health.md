@@ -33,7 +33,7 @@ The health panel and `/api/health` report the newest complete checkpoint found i
 |---|---|
 | `last_checkpoint_version` | Version of the last checkpoint, or `null` if there is none or it is unknown |
 | `versions_since_checkpoint` | Commits since that checkpoint, or all commits if there is none. `null` if unknown |
-| `checkpoint_interval` | The table's `delta.checkpointInterval`, or 100 if it is not set |
+| `checkpoint_interval` | The table's `delta.checkpointInterval`, or 100 if it is not set. `null` if the table's [metadata is unknown](api.md#unknown-metadata) |
 | `checkpoint_known` | `false` if the checkpoint could not be determined: the log listing was refused, or stopped at its limit of 20,000 files |
 
 The panel warns about checkpoint lag when more commits than `checkpoint_interval` have passed. The default of 100 is the one delta-rs uses. Spark normally writes a checkpoint every 10 commits, so for Spark tables that do not set the property the warning comes late; the panel always shows the actual number.
@@ -52,4 +52,12 @@ Before turning the setting on, make sure that all writers to the table can safel
 
 For tables with very large checkpoint parquet files (tens of millions of active files), `deltalake` may fail to load the table due to an S3 byte-range response decoding issue. LakeScope automatically falls back to reading `_delta_log/*.json` files directly via boto3 — history, schema, and health keep working. The same happens if the checkpoint is empty or damaged, or if the table's path has a character that `deltalake` does not accept, such as a line break. File-count and size statistics are unavailable in fallback mode, and so are the [health rules](#health-findings) that need them.
 
-At most 64 MiB of a commit file is read. If that is not enough to find out what the commit did, history lists it as `NOT READ` and health counts it in `commits_skipped`. In fallback mode, larger files are not read at all, and info and schema return an error if such a commit might hold newer metadata.
+At most 64 MiB of a commit file is read. If that is not enough to find out what the commit did, history lists it as `NOT READ` and health counts it in `commits_skipped`. In fallback mode, larger files are not read at all.
+
+In fallback mode, the schema, partition columns and table properties are those of the newest commit that sets them. LakeScope reads the log back from the current version, 32 commits at a time, until it finds that commit, whether it is before or after the last checkpoint. For a table that never changed them, that is commit 0. Each commit is one S3 request; the newest 1,000 are shared with the health check and the history, which need them as well.
+
+The metadata is [reported as unknown](api.md#unknown-metadata), with the reason, if the search does not get that far:
+
+- a commit on the way is not in the log, such as after old log files were cleaned up, or is damaged or larger than 64 MiB
+- the newest 10,000 commits do not set it, or 60 seconds have passed
+- the log has more than 20,000 files after the version in `_last_checkpoint`, or in total without that file, so the newest version is not certain
