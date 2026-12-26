@@ -1,5 +1,5 @@
 import json
-import boto3
+import logging
 import os
 import re
 import threading
@@ -7,15 +7,16 @@ from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
-from functools import cached_property
-from itertools import chain, islice
-from botocore.config import Config as BotoConfig
-from botocore.exceptions import ConnectionError as BotoConnectionError
-from botocore.exceptions import ClientError, ConnectTimeoutError, HTTPClientError, ReadTimeoutError
 from datetime import datetime, timezone
-from deltalake import DeltaTable
+from functools import cached_property
+from itertools import chain
 from typing import Any, Optional
-import logging
+
+import boto3
+from botocore.config import Config as BotoConfig
+from botocore.exceptions import ClientError, ConnectTimeoutError, HTTPClientError, ReadTimeoutError
+from botocore.exceptions import ConnectionError as BotoConnectionError
+from deltalake import DeltaTable
 
 from lakescope import findings, logs
 from lakescope.local_paths import LocalLogClient, file_tag, is_local
