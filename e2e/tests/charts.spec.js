@@ -1,6 +1,5 @@
-import { test, expect, ORDERS, BROKEN } from './fixtures.js'
+import { test, expect, open, ORDERS, BROKEN } from './fixtures.js'
 
-const open = (page, path) => page.goto(`/?${new URLSearchParams({ path })}`)
 const fileCountChart = page => page.getByRole('img', { name: 'Live file count per version' })
 const commit = (version, operation, added = null, removed = null, parameters = {}) =>
   ({ version, operation, num_added_files: added, num_removed_files: removed, parameters })

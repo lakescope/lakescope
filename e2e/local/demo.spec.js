@@ -1,4 +1,4 @@
-import { test, expect, LATEST } from '../tests/fixtures.js'
+import { test, expect, open, LATEST } from '../tests/fixtures.js'
 
 /** The folder with the demo tables, as the API reports it. */
 async function demoFolder(request) {
@@ -7,7 +7,7 @@ async function demoFolder(request) {
 
 test('the demo table fills every panel', async ({ page, request }) => {
   const orders = `${await demoFolder(request)}team/orders.delta`
-  await page.goto(`/?${new URLSearchParams({ path: orders })}`)
+  await open(page, orders)
 
   await expect(page.getByLabel('Table path')).toHaveValue(orders)
   await expect(page.getByTestId('path-bar')).toContainText('4 files')
@@ -21,7 +21,7 @@ test('the demo table fills every panel', async ({ page, request }) => {
 
 test('the browser lists the other local tables and stays in the opened folder', async ({ page, request }) => {
   const root = await demoFolder(request)
-  await page.goto(`/?${new URLSearchParams({ path: `${root}team/orders.delta` })}`)
+  await open(page, `${root}team/orders.delta`)
   await expect(page.getByTestId('commit-detail')).toBeVisible()
 
   await page.getByRole('button', { name: 'browse' }).click()
@@ -42,7 +42,7 @@ test('the browser lists the other local tables and stays in the opened folder', 
 
 test('a problem of a local table is explained, with a command for its path', async ({ page, request }) => {
   const path = `${await demoFolder(request)}test/small-files.delta`
-  await page.goto(`/?${new URLSearchParams({ path })}`)
+  await open(page, path)
   await expect(page.getByTestId('finding-small_files')).toContainText('merge 12 files into about 1.')
   await expect(page.getByTestId('finding-small_files')).toContainText(`OPTIMIZE delta.\`${path}\``)
 })
