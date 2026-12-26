@@ -19,6 +19,7 @@ from deltalake import DeltaTable, write_deltalake
 from mcp import Client, StdioServerParameters
 
 from lakescope import findings, logs, main, mcp_server
+from lakescope.delta_reader import CommitTooLarge
 from lakescope.sample_data.tables import (
     NO_COMMIT_INFO_KEY,
     TYPES_KEY,
@@ -668,12 +669,11 @@ def test_commits_that_do_not_say_what_they_did(local, tmp_path, broken):
 
 
 def test_commits_that_are_too_large_to_read(monkeypatch):
-    # Commit 0 stays readable, because it holds the metadata
     original = main.DeltaReader._read_log_json
 
     def read(self, s3, version):
         if version == 5:
-            raise main.CommitTooLarge(version)
+            raise CommitTooLarge(version)
         return original(self, s3, version)
 
     monkeypatch.setattr(main.DeltaReader, "_read_log_json", read)

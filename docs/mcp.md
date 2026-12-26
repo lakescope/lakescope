@@ -84,6 +84,7 @@ All tools only read. None accepts a path: the only table they can read is the on
 The answers come from the same code as the [HTTP API](api.md), with these differences:
 
 - **Unknown values** are `null`, and `notes` say what is missing and why. `null` never means 0.
+- **Unknown metadata**: if the checkpoint cannot be read and the log does not hold the table's [current metadata](api.md#unknown-metadata), `table_info`, `table_schema` and `table_health` return `null` for what depends on it, and the reason in `notes`.
 - **Limits**: an answer has at most 100 commits or 200 columns, and fewer if they are very long. Only the newest 1,000 commits can be searched. Long texts are cut after 1,000 characters, and no tool returns the rest. When something was left out, the answer says so.
 - **`complete`**: `table_history` returns `false` if commits that may match were left out or not searched. A cut commit parameter does not change it. For a table with more than 1,000 commits, or whose old commits were cleaned up, it is always `false`, even if the period is recent, because the times of commits come from the clocks of their writers and need not be in order. `table_schema` returns `false` if columns or parts of long texts were left out.
 - **Findings** do not name columns or partitions in their explanation. The UI does.

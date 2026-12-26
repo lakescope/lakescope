@@ -3,6 +3,7 @@ import logging
 import os
 import re
 import threading
+import time
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
@@ -28,6 +29,8 @@ log = logging.getLogger("delta_reader")
 # Limits on the work a single request can cause
 MAX_HISTORY_COMMITS = 1000              # newest commits kept with a loaded table
 MAX_HEALTH_COMMITS = 1000               # newest commits searched for vacuum/optimize/schema changes
+MAX_METADATA_COMMITS = 10_000           # newest commits searched for the metadata if only the JSON log can be read
+MAX_METADATA_SECONDS = 60               # the same as a time. The UI gives up after 120 seconds
 MAX_LOG_OBJECTS = 20_000                # objects listed under _delta_log/
 MAX_LOG_FILE_BYTES = 64 * 1024 * 1024   # how much of one JSON commit file is read
 MAX_POINTER_BYTES = 1024 * 1024         # size of _last_checkpoint, normally well under 1 KB
@@ -78,13 +81,22 @@ def is_s3_unreachable(e: BaseException) -> bool:
     return "operation timed out" in msg or "error sending request" in msg
 
 
-class CommitTooLarge(Exception):
-    """A commit file is over MAX_LOG_FILE_BYTES. The message is safe to return to clients."""
+class CommitUnreadable(Exception):
+    """What a commit holds is unknown. The message is safe to return to clients."""
+
+
+class CommitTooLarge(CommitUnreadable):
+    """A commit file is over MAX_LOG_FILE_BYTES."""
 
     def __init__(self, version: int):
-        super().__init__(
-            f"Commit {version} is too large to read, so the current table metadata cannot be determined"
-        )
+        super().__init__(f"Commit {version} is too large to read")
+
+
+class MetadataUnknown(Exception):
+    """The newest metadata of the table was not found. The message is safe to return to clients."""
+
+    def __init__(self, cause: Any):
+        super().__init__(f"{cause}, so the current table metadata cannot be determined")
 
 
 class NoCredentials(Exception):
@@ -371,20 +383,33 @@ class LogSnapshot:
 
     def __init__(self, reader: "DeltaReader", reason: Exception):
         self.reason = reason
-        self.s3 = reader._s3()
+        self.s3 = reader._s3(connections=HISTORY_READS)
         self._reader = reader
         self._version = Once(lambda: reader._current_version_from_s3(self.s3))
         self._metadata = Once(lambda: reader._find_metadata(self))
-        self._commits: dict[int, LogCommit] = {}
+        self._commits: dict[int, Once[LogCommit]] = {}
         self._lock = threading.Lock()
 
     @property
     def version(self) -> int:
-        return self._version.get()
+        return self._version.get()[0]
+
+    @property
+    def is_newest(self) -> bool:
+        """Whether the version is certain to be the newest one when the log was listed."""
+        return self._version.get()[1]
 
     @property
     def metadata(self) -> dict:
+        """The table's metadata at this version. Raises MetadataUnknown if it cannot be determined."""
         return self._metadata.get()
+
+    def metadata_or_error(self) -> tuple[Optional[dict], Optional[str]]:
+        """The metadata, or None and why it is unknown."""
+        try:
+            return self.metadata, None
+        except MetadataUnknown as e:
+            return None, str(e)
 
     def versions(self, from_version: int, max_results: int) -> list[int]:
         """The commits in the log from from_version up to this snapshot's version."""
@@ -393,25 +418,32 @@ class LogSnapshot:
         return [v for v in found if v <= version]
 
     def commit(self, version: int) -> "LogCommit":
-        """What a commit says about itself and the table. Raises CommitTooLarge if it cannot be read."""
-        # Requests need mostly the same commits, so waiting for each other costs less than reading them twice
+        """What a commit says about itself and the table. Raises CommitTooLarge if it is too large to read."""
+        commit = self.read(version)
+        if isinstance(commit.error, CommitTooLarge):
+            raise commit.error
+        return commit
+
+    def read(self, version: int) -> "LogCommit":
+        """Like commit, but a commit that cannot be read is returned with the error."""
+        # Requests need mostly the same commits, so waiting for each other costs less than reading them twice.
+        # Older ones are only needed once, for the metadata, and there can be many
+        if version <= self.version - max(MAX_HISTORY_COMMITS, MAX_HEALTH_COMMITS):
+            return self._read(version)
         with self._lock:
             if version not in self._commits:
-                self._commits[version] = self._read(version)
+                self._commits[version] = Once(lambda: self._read(version))
             commit = self._commits[version]
-        if commit.too_large:
-            raise CommitTooLarge(version)
-        return commit
+        return commit.get()  # without the lock, so that several commits can be read at the same time
 
     def _read(self, version: int) -> "LogCommit":
         try:
             actions = self._reader._read_log_json(self.s3, version)
-        except CommitTooLarge:
-            return LogCommit(too_large=True)
-        # The rest, such as the list of files, can be large and is not needed
+        except CommitUnreadable as e:
+            return LogCommit(error=e)
         return LogCommit(
-            info=next((a["commitInfo"] for a in actions if "commitInfo" in a), None),
-            metadata=next((a["metaData"] for a in actions if "metaData" in a), None),
+            info=next((a["commitInfo"] for a in actions if a.get("commitInfo") is not None), None),
+            metadata=next((a["metaData"] for a in actions if a.get("metaData") is not None), None),
         )
 
 
@@ -421,7 +453,7 @@ class LogCommit:
 
     info: Optional[dict] = None
     metadata: Optional[dict] = None
-    too_large: bool = False
+    error: Optional[CommitUnreadable] = None    # if set, the commit may hold either of them
 
 
 @dataclass
@@ -514,7 +546,7 @@ class DeltaReader:
             snapshot = self._load_snapshot() if self._store is None else self._store.get(self.path, self._refresh)
         try:
             yield snapshot
-        except CommitTooLarge:
+        except MetadataUnknown:
             raise  # loading again would not help
         except BaseException as e:
             # A timeout says nothing about the loaded table, unless its history is now incomplete
@@ -642,13 +674,7 @@ class DeltaReader:
 
         Reads only as far as needed. Raises CommitTooLarge if commitInfo is not in the first MAX_LOG_FILE_BYTES.
         """
-        key = self._commit_key(version)
-        try:
-            obj = s3.get_object(Bucket=self.bucket, Key=key)
-        except ClientError as e:
-            if e.response.get("Error", {}).get("Code") in ("NoSuchKey", "404"):
-                raise FileNotFoundError(key) from e
-            raise
+        obj = self._open_commit(s3, version)
         with closing(obj["Body"]) as body:
             for line in _lines(body, MAX_LOG_FILE_BYTES + 1):  # one more, to tell a file of exactly this size
                 if b'"commitInfo"' in line:
@@ -727,23 +753,50 @@ class DeltaReader:
     def _commit_key(self, version: int) -> str:
         return f"{self._log_prefix}{version:020d}.json"
 
-    def _read_log_json(self, s3, version: int) -> list[dict]:
-        """Return a commit's actions. Raises CommitTooLarge so callers never mistake it for an empty commit."""
+    def _open_commit(self, s3, version: int) -> dict:
+        """The answer of S3 with a commit file. Raises FileNotFoundError if there is no such commit."""
         key = self._commit_key(version)
         try:
-            obj = s3.get_object(Bucket=self.bucket, Key=key)
-            if obj["ContentLength"] > MAX_LOG_FILE_BYTES:
-                obj["Body"].close()
-                log.warning("Not reading commit %d: log file is %d bytes", version, obj["ContentLength"])
-                raise CommitTooLarge(version)
-            body = obj["Body"].read()  # bytes, because splitting text would also split at U+2028 inside a value
-            return [json.loads(line) for line in body.splitlines() if line.strip()]
-        except CommitTooLarge:
+            return s3.get_object(Bucket=self.bucket, Key=key)
+        except ClientError as e:
+            if e.response.get("Error", {}).get("Code") in ("NoSuchKey", "404"):
+                raise FileNotFoundError(key) from e
             raise
+
+    def _read_log_json(self, s3, version: int) -> list[dict]:
+        """The commitInfo and metaData actions of a commit.
+
+        Raises CommitUnreadable so callers never mistake a commit they know nothing about for one without them.
+        """
+        found = []
+        is_empty = True
+        try:
+            obj = self._open_commit(s3, version)
+            with closing(obj["Body"]) as body:
+                if obj["ContentLength"] > MAX_LOG_FILE_BYTES:
+                    log.warning("Not reading commit %d: log file is %d bytes", version, obj["ContentLength"])
+                    raise CommitTooLarge(version)
+                # Every line is parsed, to notice a damaged file. The other actions, such as the list of files,
+                # can be large, so they are not kept
+                for line in _lines(body, MAX_LOG_FILE_BYTES + 1):
+                    if not line.strip():
+                        continue
+                    is_empty = False
+                    action = json.loads(line)
+                    if any(action.get(name) is not None for name in ("commitInfo", "metaData")):
+                        found.append(action)
+            if is_empty:
+                raise ValueError("the file is empty")  # such as after a crash of the writer
+            return found
+        except CommitUnreadable:
+            raise
+        except FileNotFoundError:
+            raise CommitUnreadable(f"Commit {version} is not in the log") from None
         except Exception as e:
             if is_s3_unreachable(e):
-                raise  # not an empty commit, and the next one would wait just as long
-            return []
+                raise  # the next commit would wait just as long
+            log.warning("Could not read commit %d: %s", version, e)
+            raise CommitUnreadable(f"Commit {version} could not be read") from None
 
     def _get_checkpoint_version(self, s3) -> Optional[int]:
         """The version in _last_checkpoint, or None if it is missing or not valid.
@@ -811,7 +864,7 @@ class DeltaReader:
         return (found[-1] if found else None), True
 
     def _checkpoint_health(self, s3, current_version: int, configuration: Optional[dict]) -> dict:
-        """The checkpoint fields of the health API."""
+        """The checkpoint fields of the health API. Without a configuration, the interval is unknown."""
         try:
             last, known = self._find_last_checkpoint(s3, current_version)
         except Exception as e:
@@ -829,7 +882,7 @@ class DeltaReader:
         return {
             "last_checkpoint_version": last,
             "versions_since_checkpoint": since,
-            "checkpoint_interval": _checkpoint_interval(configuration),
+            "checkpoint_interval": None if configuration is None else _checkpoint_interval(configuration),
             "checkpoint_known": known,
         }
 
@@ -858,9 +911,14 @@ class DeltaReader:
 
     def _list_commits(self, s3, from_version: int, max_results: int) -> dict[int, Optional[str]]:
         """The versions in the log at or after from_version, each with a tag that changes if its file is replaced."""
+        return self._list_log(s3, from_version, max_results)[0]
+
+    def _list_log(self, s3, from_version: int, max_results: int) -> tuple[dict[int, Optional[str]], bool]:
+        """Like _list_commits, and whether the listing reached the end of the log."""
         # StartAfter is exclusive. Without the .json suffix this sorts before from_version's own file
         start_after = f"{self._log_prefix}{from_version:020d}"
         commits: dict[int, Optional[str]] = {}
+        listed = 0
         for page in s3.get_paginator("list_objects_v2").paginate(
             Bucket=self.bucket,
             Prefix=self._log_prefix,
@@ -868,6 +926,7 @@ class DeltaReader:
             PaginationConfig={"MaxItems": MAX_LOG_OBJECTS},
         ):
             for obj in page.get("Contents", []):
+                listed += 1
                 name, _, extension = obj["Key"].split("/")[-1].partition(".")
                 if extension != "json" or len(name) != 20 or not name.isdigit():
                     continue  # not a commit
@@ -875,34 +934,45 @@ class DeltaReader:
                 if version >= from_version:
                     commits[version] = obj.get("ETag")
                     if len(commits) >= max_results:
-                        return commits
-        return commits
+                        return commits, False
+        return commits, listed < MAX_LOG_OBJECTS
 
-    def _current_version_from_s3(self, s3) -> int:
-        """The newest version in the log. Starts at the last checkpoint, to list fewer files."""
+    def _current_version_from_s3(self, s3) -> tuple[int, bool]:
+        """The newest version in the log, and whether that is certain. Starts at the last checkpoint, to list fewer files."""
         checkpoint = self._get_checkpoint_version(s3)
-        versions = self._list_log_versions(s3, from_version=checkpoint or 0, max_results=MAX_LOG_OBJECTS)
+        versions, complete = self._list_log(s3, from_version=checkpoint or 0, max_results=MAX_LOG_OBJECTS)
         if versions:
-            return versions[-1]
+            return max(versions), complete
         if checkpoint is not None:
-            return checkpoint
+            return checkpoint, complete
         raise RuntimeError("Cannot determine table version: no .json files in _delta_log/")
 
     def _find_metadata(self, snapshot: LogSnapshot) -> dict:
-        """Scan JSON log files to find the most recent metaData action.
+        """The newest metaData action in the JSON log, up to the version of the snapshot.
 
-        Raises CommitTooLarge rather than skip a commit that may hold newer metadata.
+        Reads back from that version, one version after the other. A checkpoint does not end the search: the
+        metadata can be older, and the checkpoint cannot be read. Raises MetadataUnknown rather than go past a
+        commit that may hold newer metadata, or stop at a limit without saying so.
         """
-        checkpoint = self._get_checkpoint_version(snapshot.s3)
-        # Commits from the checkpoint on may hold a schema change. Commit 0 has the metadata of a new table
-        versions = snapshot.versions(from_version=checkpoint or 0, max_results=100)
-        if 0 not in versions:
-            versions = [0, *versions]
-        for version in reversed(versions):
-            metadata = snapshot.commit(version).metadata
-            if metadata is not None:
-                return metadata
-        return {}
+        if not snapshot.is_newest:
+            raise MetadataUnknown(f"The log has too many files to list, and version {snapshot.version} may not be the "
+                                  "newest")
+        deadline = time.monotonic() + MAX_METADATA_SECONDS
+        oldest = max(0, snapshot.version - MAX_METADATA_COMMITS + 1)
+        with ThreadPoolExecutor(HISTORY_READS) as pool:
+            for newest in range(snapshot.version, oldest - 1, -HISTORY_READS):
+                if time.monotonic() >= deadline:
+                    raise MetadataUnknown(f"The search in the log was stopped after {MAX_METADATA_SECONDS} seconds, at "
+                                          f"version {newest}")
+                for commit in pool.map(snapshot.read, range(newest, max(oldest, newest - HISTORY_READS + 1) - 1, -1)):
+                    if commit.metadata is not None:
+                        return commit.metadata
+                    if commit.error is not None:
+                        raise MetadataUnknown(commit.error)
+        if oldest > 0:
+            raise MetadataUnknown(f"The newest {MAX_METADATA_COMMITS:,} commits do not hold the table metadata and older "
+                                  "ones were not searched")
+        raise MetadataUnknown("No commit in the log holds the table metadata")
 
     # -------------------------------------------------------------------------
     # Public API
@@ -940,23 +1010,26 @@ class DeltaReader:
             "total_rows": total_rows,
             "created_time": meta.created_time,
             "configuration": meta.configuration or {},
+            "metadata_error": None,
         }
 
     def _info_from_log(self, snapshot: LogSnapshot) -> dict:
-        """The fields that the metadata in the JSON log gives (no parquet involved)."""
-        metadata = snapshot.metadata
+        """The fields that the metadata in the JSON log gives (no parquet involved). None if they are unknown."""
+        metadata, error = snapshot.metadata_or_error()
+        known = metadata is not None
         return {
             "path": self.path,
             "version": snapshot.version,
-            "name": metadata.get("name") or self._folder_name,
+            "name": metadata.get("name") or self._folder_name if known else None,
             "description": None,
-            "partition_columns": metadata.get("partitionColumns", []),
+            "partition_columns": metadata.get("partitionColumns", []) if known else None,
             "num_files": None,       # not derivable without checkpoint parquet
             "total_size_bytes": None,
             "avg_file_size_bytes": None,
             "total_rows": None,
-            "created_time": metadata.get("createdTime"),
-            "configuration": metadata.get("configuration") or {},
+            "created_time": metadata.get("createdTime") if known else None,
+            "configuration": metadata.get("configuration") or {} if known else None,
+            "metadata_error": error,
         }
 
     def get_history(self, limit: int = 100) -> list[dict]:
@@ -983,6 +1056,7 @@ class DeltaReader:
         return result
 
     def get_schema(self) -> list[dict]:
+        """The columns. Raises MetadataUnknown if they cannot be determined, because a list cannot say so."""
         with self._open() as snapshot:
             if isinstance(snapshot, TableSnapshot):
                 return _schema_fields(json.loads(snapshot.schema_json))
@@ -1062,16 +1136,18 @@ class DeltaReader:
             **self._findings(version, checkpoint, configuration, metadata.partition_columns,
                              self._partitions(snapshot), [e for e in history if _TOO_LARGE not in e], quote_table),
             **search.fields(),
+            "metadata_error": None,
         }
 
     def _health_from_log(self, snapshot: LogSnapshot, quote_table: bool) -> dict:
         version = snapshot.version
+        # First, because it reads several commits at the same time, and most of them are needed below
+        metadata, metadata_error = snapshot.metadata_or_error()
         # Search only the newest commits; each one costs an S3 request
         versions = snapshot.versions(
             from_version=max(0, version - MAX_HEALTH_COMMITS + 1), max_results=MAX_HEALTH_COMMITS,
         )
         search = HealthSearch()
-        metadata = None
         history = []
         for v in reversed(versions):
             try:
@@ -1079,20 +1155,11 @@ class DeltaReader:
             except CommitTooLarge:
                 search.commits_skipped += 1
                 continue
-            if metadata is None:
-                metadata = commit.metadata
             entry = {**(commit.info or {}), "version": v}
             history.append(entry)
             search.add(entry)
             if search.is_complete:
                 break
-
-        if metadata is None and 0 not in versions:
-            # Not changed by the commits searched, so use the metadata the table was created with
-            try:
-                metadata = snapshot.commit(0).metadata
-            except CommitTooLarge:
-                pass  # the checkpoint interval has a default, and the vacuum rule is not evaluated
 
         configuration = None if metadata is None else metadata.get("configuration") or {}
         checkpoint = self._checkpoint_health(snapshot.s3, version, configuration)
@@ -1102,6 +1169,7 @@ class DeltaReader:
             **self._findings(version, checkpoint, configuration,
                              (metadata or {}).get("partitionColumns") or [], None, history, quote_table),
             **search.fields(),
+            "metadata_error": metadata_error,
         }
 
 

@@ -1,5 +1,5 @@
 import React from 'react'
-import { s, OpBadge, Metric, Spinner, fmtBytes, fmtDuration, fmtRows, fmtTs } from './ui.jsx'
+import { s, OpBadge, Metric, Spinner, Warning, fmtBytes, fmtDuration, fmtRows, fmtTs } from './ui.jsx'
 
 export function CommitDetail({ commits, selectedV }) {
   const c = commits?.find(x => x.version === selectedV)
@@ -98,7 +98,8 @@ function ColumnType({ type }) {
   return type.split(/(?<=[<,])/).map((part, i) => <React.Fragment key={i}>{i > 0 && <wbr />}{part}</React.Fragment>)
 }
 
-export function SchemaPanel({ schema, partitionColumns, loading, error }) {
+/** unknown says why the columns cannot be determined, if so. The schema API then returns an error with the same text. */
+export function SchemaPanel({ schema, partitionColumns, loading, error, unknown }) {
   const generatedCount = schema?.filter(f => f.generated_expression).length ?? 0
   const partitions = new Set(partitionColumns)
   return (
@@ -112,7 +113,8 @@ export function SchemaPanel({ schema, partitionColumns, loading, error }) {
         )}
       </div>
       {loading && <Spinner />}
-      {error && <div style={{ color: 'var(--red)', fontSize: 12 }}>⚠ {error}</div>}
+      {unknown && !loading && <Warning>The columns are unknown. {unknown}.</Warning>}
+      {error && !unknown && <div style={{ color: 'var(--red)', fontSize: 12 }}>⚠ {error}</div>}
       {schema?.map(f => (
         <div key={f.name} data-testid="schema-column" style={{
           padding: '6px 0', borderBottom: '0.5px solid var(--border)', overflowWrap: 'anywhere',
