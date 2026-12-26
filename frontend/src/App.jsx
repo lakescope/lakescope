@@ -1,13 +1,16 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react'
 import { api } from './api.js'
-import { Metric, Spinner, ErrorBox, fmt } from './components/ui.jsx'
+import { filterCommits, freshnessInfo } from './commits.js'
+import { Metric, Spinner, ErrorBox, fmtBytes, fmtRows } from './components/ui.jsx'
 import PathBar from './components/PathBar.jsx'
 import CommitTimeline from './components/CommitTimeline.jsx'
 import { CommitDetail, SchemaPanel } from './components/DetailPanels.jsx'
 import { FileCountChart, OpsChart, FileSizeChart } from './components/Charts.jsx'
 import HealthPanel from './components/HealthPanel.jsx'
-import FrequencyHeatmap, { freshnessInfo } from './components/FrequencyHeatmap.jsx'
+import FrequencyHeatmap from './components/FrequencyHeatmap.jsx'
 import S3Sidebar from './components/S3Sidebar.jsx'
+import EmptyState from './components/EmptyState.jsx'
+import ShortcutsOverlay from './components/ShortcutsOverlay.jsx'
 
 /** Loads data for a table. Data of another table, or from before a failed load, is never kept. */
 function useAsync(fn) {
@@ -43,65 +46,12 @@ function getRecent() {
   try { return JSON.parse(localStorage.getItem('lakescope_recent') || '[]') } catch { return [] }
 }
 
+const urlParam = (name) => new URLSearchParams(window.location.search).get(name)
+
 /** The commit version in a link, or null if it is missing or not a version number. */
 function versionFromUrl() {
-  const v = new URLSearchParams(window.location.search).get('v') ?? ''
+  const v = urlParam('v') ?? ''
   return /^\d+$/.test(v) && Number.isSafeInteger(Number(v)) ? Number(v) : null
-}
-
-const SHORTCUTS = [
-  ['⌘K', 'Focus path input'],
-  ['⌘B', 'Toggle table browser'],
-  ['r', 'Refresh table'],
-  ['j / ↓', 'Next commit'],
-  ['k / ↑', 'Previous commit'],
-  ['Esc', 'Close panels'],
-  ['?', 'Toggle this panel'],
-]
-
-function ShortcutsOverlay({ onClose }) {
-  return (
-    <div
-      role="dialog"
-      aria-label="Keyboard shortcuts"
-      onClick={onClose}
-      style={{
-        position: 'fixed', inset: 0, zIndex: 2000,
-        background: 'rgba(0,0,0,0.55)', backdropFilter: 'blur(4px)',
-        display: 'flex', alignItems: 'center', justifyContent: 'center',
-      }}
-    >
-      <div onClick={e => e.stopPropagation()} style={{
-        background: 'var(--surface)',
-        border: '1px solid var(--border2)',
-        borderRadius: 'var(--radius-lg)',
-        padding: '20px 24px', minWidth: 300,
-        boxShadow: '0 24px 80px rgba(0,0,0,0.6)',
-      }}>
-        <div style={{
-          fontSize: 12, fontWeight: 500, color: 'var(--muted2)',
-          textTransform: 'uppercase', letterSpacing: '0.08em',
-          marginBottom: 16, fontFamily: 'var(--font-sans)',
-        }}>keyboard shortcuts</div>
-        {SHORTCUTS.map(([key, label]) => (
-          <div key={key} style={{
-            display: 'flex', justifyContent: 'space-between', alignItems: 'center',
-            padding: '7px 0', borderBottom: '0.5px solid var(--border)',
-          }}>
-            <span style={{ fontFamily: 'var(--font-sans)', fontSize: 13, color: 'var(--muted2)' }}>{label}</span>
-            <kbd style={{
-              fontFamily: 'var(--font-mono)', fontSize: 11, padding: '2px 8px',
-              background: 'var(--surface2)', border: '1px solid var(--border2)',
-              borderRadius: 4, color: 'var(--teal)',
-            }}>{key}</kbd>
-          </div>
-        ))}
-        <div style={{ marginTop: 14, fontSize: 11, color: 'var(--muted)', fontFamily: 'var(--font-sans)', textAlign: 'center' }}>
-          click anywhere to close
-        </div>
-      </div>
-    </div>
-  )
 }
 
 export default function App() {
@@ -112,19 +62,16 @@ export default function App() {
   const health = useAsync(api.health)
 
   // Initialise from URL so refreshing and sharing links work
-  const [path, setPath] = useState(() => new URLSearchParams(window.location.search).get('path') || '')
+  const [path, setPath] = useState(() => urlParam('path') || '')
   const [selectedV, setSelectedV] = useState(versionFromUrl)
-  const [filter, setFilter] = useState(() => new URLSearchParams(window.location.search).get('op') || 'ALL')
+  const [filter, setFilter] = useState(() => urlParam('op') || 'ALL')
   const [sidebarOpen, setSidebarOpen] = useState(false)
   const [showShortcuts, setShowShortcuts] = useState(false)
   const [recentTables, setRecentTables] = useState(getRecent)
   const pathInputRef = useRef(null)
 
-  const loadAll = useCallback(async (targetPath) => {
-    const p = targetPath !== undefined ? targetPath : path
-    await Promise.all([
-      info.run(p), history.run(p), schema.run(p), files.run(p), health.run(p)
-    ])
+  const loadAll = useCallback(async (table = path) => {
+    await Promise.all([info, history, schema, files, health].map(panel => panel.run(table)))
   }, [path])
 
   const handlePathChange = useCallback((newPath) => {
@@ -138,7 +85,7 @@ export default function App() {
 
   // Load URL path on first mount
   useEffect(() => {
-    const urlPath = new URLSearchParams(window.location.search).get('path')
+    const urlPath = urlParam('path')
     if (urlPath) loadAll(urlPath)
   }, []) // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -151,16 +98,25 @@ export default function App() {
 
   // Keep URL in sync with UI state
   useEffect(() => {
-    const u = new URL(window.location)
-    if (path) u.searchParams.set('path', path); else u.searchParams.delete('path')
-    if (selectedV != null) u.searchParams.set('v', String(selectedV)); else u.searchParams.delete('v')
-    if (filter !== 'ALL') u.searchParams.set('op', filter); else u.searchParams.delete('op')
-    window.history.replaceState(null, '', u)
+    const url = new URL(window.location)
+    const values = { path: path || null, v: selectedV, op: filter === 'ALL' ? null : filter }
+    for (const [name, value] of Object.entries(values)) {
+      if (value == null) url.searchParams.delete(name)
+      else url.searchParams.set(name, value)
+    }
+    window.history.replaceState(null, '', url)
   }, [path, selectedV, filter])
 
   // Keyboard shortcuts
   useEffect(() => {
-    const down = (e) => {
+    /** Select the commit that many rows below the selected one, in the filtered list. */
+    const selectNeighbor = (offset) => {
+      const commits = filterCommits(history.data, filter)
+      const index = commits.findIndex(c => c.version === selectedV)
+      const neighbor = commits[index + offset]
+      if (neighbor) setSelectedV(neighbor.version)
+    }
+    const handleKeyDown = (e) => {
       if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA') return
 
       if ((e.metaKey || e.ctrlKey) && e.key === 'k') {
@@ -187,29 +143,23 @@ export default function App() {
         setShowShortcuts(o => !o)
         return
       }
-      // j / ↓  →  next commit in filtered list
       if ((e.key === 'j' || e.key === 'ArrowDown') && history.data) {
         e.preventDefault()
-        const commits = filter === 'ALL' ? history.data : history.data.filter(c => c.operation?.toUpperCase().includes(filter))
-        const idx = commits.findIndex(c => c.version === selectedV)
-        if (idx < commits.length - 1) setSelectedV(commits[idx + 1].version)
+        selectNeighbor(1)
         return
       }
-      // k / ↑  →  previous commit
       if ((e.key === 'k' || e.key === 'ArrowUp') && history.data) {
         e.preventDefault()
-        const commits = filter === 'ALL' ? history.data : history.data.filter(c => c.operation?.toUpperCase().includes(filter))
-        const idx = commits.findIndex(c => c.version === selectedV)
-        if (idx > 0) setSelectedV(commits[idx - 1].version)
-        return
+        selectNeighbor(-1)
       }
     }
-    window.addEventListener('keydown', down)
-    return () => window.removeEventListener('keydown', down)
+    window.addEventListener('keydown', handleKeyDown)
+    return () => window.removeEventListener('keydown', handleKeyDown)
   }, [history.data, selectedV, filter, path, loadAll])
 
   const anyLoading = info.loading || history.loading
   const hasData = !!info.data
+  const freshness = freshnessInfo(history.data)
 
   return (
     <div style={{ display: 'flex', minHeight: '100vh' }}>
@@ -259,53 +209,10 @@ export default function App() {
             loading={anyLoading}
           />
 
-          {/* Empty state */}
           {!hasData && !anyLoading && (
-            <div className="animate-in" style={{
-              display: 'flex', flexDirection: 'column', alignItems: 'center',
-              padding: '60px 24px', gap: 10,
-            }}>
-              <div style={{ fontSize: 40, color: 'var(--border2)' }}>△</div>
-              <div style={{ fontFamily: 'var(--font-mono)', fontSize: 13, color: 'var(--muted2)' }}>
-                enter an s3:// path or browse to load a delta table
-              </div>
-              <div style={{ fontSize: 12, color: 'var(--muted)', opacity: 0.7, textAlign: 'center', lineHeight: 1.7 }}>
-                reads directly from <span style={{ fontFamily: 'var(--font-mono)' }}>_delta_log/</span> · no spark required
-                <br />credentials via <span style={{ fontFamily: 'var(--font-mono)' }}>AWS_*</span> env vars or <span style={{ fontFamily: 'var(--font-mono)' }}>~/.aws/credentials</span>
-              </div>
-
-              {recentTables.length > 0 && (
-                <div style={{ marginTop: 24, width: '100%', maxWidth: 520 }}>
-                  <div style={{
-                    fontSize: 11, color: 'var(--muted)', textTransform: 'uppercase',
-                    letterSpacing: '0.08em', marginBottom: 10, fontFamily: 'var(--font-sans)',
-                  }}>
-                    recent tables
-                  </div>
-                  {recentTables.map(p => (
-                    <button
-                      key={p}
-                      onClick={() => handlePathChange(p)}
-                      onMouseEnter={e => { e.currentTarget.style.borderColor = 'rgba(45,212,191,0.35)'; e.currentTarget.style.background = 'var(--surface3)' }}
-                      onMouseLeave={e => { e.currentTarget.style.borderColor = 'var(--border)'; e.currentTarget.style.background = 'var(--surface2)' }}
-                      style={{
-                        display: 'block', width: '100%', textAlign: 'left',
-                        padding: '9px 14px', marginBottom: 6,
-                        background: 'var(--surface2)', border: '1px solid var(--border)',
-                        borderRadius: 'var(--radius)', cursor: 'pointer',
-                        fontFamily: 'var(--font-mono)', fontSize: 12, color: 'var(--teal)',
-                        transition: 'border-color 0.15s, background 0.15s',
-                      }}
-                    >
-                      {p}
-                    </button>
-                  ))}
-                </div>
-              )}
-            </div>
+            <EmptyState recentTables={recentTables} onSelect={handlePathChange} />
           )}
 
-          {/* Loading state */}
           {anyLoading && !hasData && (
             <div style={{ marginBottom: 20 }}><Spinner /></div>
           )}
@@ -315,27 +222,22 @@ export default function App() {
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(160px, 1fr))', gap: 8, marginBottom: 20 }}>
               <Metric
                 label="avg file size"
-                value={fmt(info.data.avg_file_size_bytes, { bytes: true })}
+                value={fmtBytes(info.data.avg_file_size_bytes)}
                 accent={info.data.avg_file_size_bytes < 10_485_760 ? 'var(--amber)' : undefined}
                 tooltip="Average size per live file. The table health panel says whether OPTIMIZE would help." />
               <Metric
                 label="total rows"
-                value={info.data.total_rows != null ? fmt(info.data.total_rows, { rows: true }) : '—'}
+                value={fmtRows(info.data.total_rows)}
                 tooltip="Rows in the live files, without rows removed by deletion vectors. Shows — when it is unknown: at least one file has no row count in its statistics, or the file statistics could not be read." />
               <Metric
                 label="partitioned by"
                 value={info.data.partition_columns?.join(', ') || 'none'}
                 tooltip="Columns used to physically partition data into subdirectories. Queries filtering on these columns skip irrelevant partitions entirely." />
-              {(() => {
-                const f = freshnessInfo(history.data)
-                return (
-                  <Metric
-                    label="data freshness"
-                    value={f ? f.label : '—'}
-                    accent={f?.accent}
-                    tooltip="Time since the last data-modifying operation (WRITE, MERGE, DELETE). Green = updated today, red = not updated in over 7 days." />
-                )
-              })()}
+              <Metric
+                label="data freshness"
+                value={freshness?.label ?? '—'}
+                accent={freshness?.accent}
+                tooltip="Time since the last data-modifying operation (WRITE, MERGE, DELETE). Green = updated today, red = not updated in over 7 days." />
             </div>
           )}
 
@@ -343,7 +245,7 @@ export default function App() {
             <div style={{ display: 'flex', flexDirection: 'column', gap: 12, marginBottom: 12 }}>
               {/* Charts row — responsive */}
               <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))', gap: 12 }}>
-                <FileCountChart commits={history.data} currentFileCount={info.data?.num_files} />
+                <FileCountChart commits={history.data} currentFileCount={info.data.num_files} />
                 <OpsChart commits={history.data} />
                 <FileSizeChart filesData={files.data} />
               </div>

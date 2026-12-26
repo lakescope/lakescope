@@ -20,7 +20,6 @@ export const s = {
     gap: 6,
     fontFamily: 'var(--font-sans)',
   },
-  mono: { fontFamily: 'var(--font-mono)' },
 }
 
 const OP_COLORS = {
@@ -38,8 +37,8 @@ const OP_COLORS = {
 }
 
 export function opStyle(op) {
-  const key = Object.keys(OP_COLORS).find(k => (op || '').toUpperCase().includes(k)) || '__'
-  return OP_COLORS[key] || { color: 'var(--muted2)', bg: 'var(--gray-dim)' }
+  const name = Object.keys(OP_COLORS).find(known => (op || '').toUpperCase().includes(known))
+  return OP_COLORS[name] || { color: 'var(--muted2)', bg: 'var(--gray-dim)' }
 }
 
 export function OpBadge({ op }) {
@@ -58,7 +57,7 @@ export function OpBadge({ op }) {
   )
 }
 
-export function Metric({ label, value, sub, accent, tooltip }) {
+export function Metric({ label, value, accent, tooltip }) {
   const [tipVisible, setTipVisible] = useState(false)
   return (
     <div data-testid={`metric-${label.replace(/ /g, '-')}`} style={{
@@ -111,7 +110,6 @@ export function Metric({ label, value, sub, accent, tooltip }) {
         )}
       </div>
       <div style={{ fontSize: 26, fontWeight: 600, fontFamily: 'var(--font-mono)', color: accent || 'var(--text)' }}>{value}</div>
-      {sub && <div style={{ fontSize: 11, color: 'var(--muted)', marginTop: 2 }}>{sub}</div>}
     </div>
   )
 }
@@ -141,23 +139,28 @@ export function ErrorBox({ msg }) {
   )
 }
 
-export function fmt(n, opts = {}) {
-  if (n == null) return '—'
-  if (opts.bytes) {
-    const units = ['B', 'KB', 'MB', 'GB', 'TB']
-    let i = 0, v = n
-    while (v >= 1024 && i < units.length - 1) { v /= 1024; i++ }
-    return `${v.toFixed(i === 0 ? 0 : 1)} ${units[i]}`
-  }
-  if (opts.rows) {
-    if (n >= 1e9) return (n / 1e9).toFixed(2) + 'B'
-    if (n >= 1e6) return (n / 1e6).toFixed(2) + 'M'
-    if (n >= 1e3) return (n / 1e3).toFixed(1) + 'K'
-    return String(n)
-  }
-  return n.toLocaleString()
+export function fmtBytes(bytes) {
+  if (bytes == null) return '—'
+  const units = ['B', 'KB', 'MB', 'GB', 'TB']
+  let value = bytes
+  let unit = 0
+  while (value >= 1024 && unit < units.length - 1) { value /= 1024; unit++ }
+  return `${value.toFixed(unit === 0 ? 0 : 1)} ${units[unit]}`
 }
 
+export function fmtRows(rows) {
+  if (rows == null) return '—'
+  if (rows >= 1e9) return (rows / 1e9).toFixed(2) + 'B'
+  if (rows >= 1e6) return (rows / 1e6).toFixed(2) + 'M'
+  if (rows >= 1e3) return (rows / 1e3).toFixed(1) + 'K'
+  return String(rows)
+}
+
+export function fmtDuration(ms) {
+  return ms ? (ms / 1000).toFixed(1) + 's' : '—'
+}
+
+/** A timestamp in milliseconds as date and time (UTC). */
 export function fmtTs(ts) {
   if (!ts) return '—'
   return new Date(ts).toISOString().replace('T', ' ').slice(0, 19)

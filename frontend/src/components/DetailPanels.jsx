@@ -1,10 +1,10 @@
 import React from 'react'
-import { s, OpBadge, Metric, Spinner, fmt, fmtTs } from './ui.jsx'
+import { s, OpBadge, Metric, Spinner, fmtBytes, fmtDuration, fmtRows, fmtTs } from './ui.jsx'
 
 export function CommitDetail({ commits, selectedV }) {
   const c = commits?.find(x => x.version === selectedV)
 
-  const writeAmp = c?.num_added_files && c?.num_removed_files && c.num_removed_files > 0
+  const writeAmp = c?.num_added_files && c.num_removed_files > 0
     ? (c.num_added_files / c.num_removed_files).toFixed(2)
     : null
 
@@ -34,7 +34,7 @@ export function CommitDetail({ commits, selectedV }) {
           {/* User + duration meta row */}
           <div style={{ display: 'flex', gap: 20, marginBottom: 16, fontSize: 13, fontFamily: 'var(--font-mono)' }}>
             <MetaItem label="user" value={(c.user || '—').slice(0, 40)} />
-            <MetaItem label="duration" value={c.execution_time_ms ? (c.execution_time_ms / 1000).toFixed(1) + 's' : '—'} />
+            <MetaItem label="duration" value={fmtDuration(c.execution_time_ms)} />
           </div>
 
           {/* Stats grid */}
@@ -42,8 +42,8 @@ export function CommitDetail({ commits, selectedV }) {
             <Metric label="files added" value={c.num_added_files ?? '—'} accent="var(--green)" />
             <Metric label="files removed" value={c.num_removed_files ?? '—'} accent={c.num_removed_files ? 'var(--red)' : undefined} />
             <Metric label="write amp" value={writeAmp ?? '—'} />
-            <Metric label="rows out" value={c.num_output_rows != null ? fmt(c.num_output_rows, { rows: true }) : '—'} />
-            <Metric label="size" value={c.size_bytes ? fmt(c.size_bytes, { bytes: true }) : '—'} />
+            <Metric label="rows out" value={fmtRows(c.num_output_rows)} />
+            <Metric label="size" value={c.size_bytes ? fmtBytes(c.size_bytes) : '—'} />
           </div>
 
           {/* Parameters */}
@@ -113,7 +113,7 @@ export function SchemaPanel({ schema, partitionColumns, loading, error }) {
       </div>
       {loading && <Spinner />}
       {error && <div style={{ color: 'var(--red)', fontSize: 12 }}>⚠ {error}</div>}
-      {schema && schema.map(f => (
+      {schema?.map(f => (
         <div key={f.name} data-testid="schema-column" style={{
           padding: '6px 0', borderBottom: '0.5px solid var(--border)', overflowWrap: 'anywhere',
         }}>

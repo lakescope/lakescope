@@ -1,6 +1,6 @@
 import React, { useEffect, useRef } from 'react'
 import { Chart } from 'chart.js/auto'
-import { s, Spinner, opStyle } from './ui.jsx'
+import { s, opStyle } from './ui.jsx'
 import { fileCounts } from '../fileCounts.js'
 
 /** A canvas cannot use CSS variables, so replace var(--name) with its value. */
@@ -10,18 +10,15 @@ function canvasColor(color) {
 }
 
 export function FileCountChart({ commits, currentFileCount }) {
-  const ref = useRef(null)
-  const chartRef = useRef(null)
+  const canvasRef = useRef(null)
 
   // Commits are newest first; the chart runs from oldest to newest
   const counts = fileCounts(commits || [], currentFileCount).reverse()
   const labels = (commits || []).map(c => `v${c.version}`).reverse()
 
   useEffect(() => {
-    if (!commits || !ref.current) return
-    if (chartRef.current) chartRef.current.destroy()
-
-    chartRef.current = new Chart(ref.current, {
+    if (!commits || !canvasRef.current) return
+    const chart = new Chart(canvasRef.current, {
       type: 'line',
       data: {
         labels,
@@ -48,7 +45,7 @@ export function FileCountChart({ commits, currentFileCount }) {
         }
       }
     })
-    return () => chartRef.current?.destroy()
+    return () => chart.destroy()
   }, [commits, currentFileCount])
 
   return (
@@ -59,7 +56,7 @@ export function FileCountChart({ commits, currentFileCount }) {
       ) : (
         <div style={{ position: 'relative', height: 160 }}>
           {/* The text is for screen readers and tests; browsers show only the canvas */}
-          <canvas ref={ref} role="img" aria-label="Live file count per version">
+          <canvas ref={canvasRef} role="img" aria-label="Live file count per version">
             {labels.map((label, i) => `${label}: ${counts[i] ?? 'unknown'}`).join(', ')}
           </canvas>
         </div>
@@ -69,24 +66,20 @@ export function FileCountChart({ commits, currentFileCount }) {
 }
 
 export function OpsChart({ commits }) {
-  const ref = useRef(null)
-  const chartRef = useRef(null)
+  const canvasRef = useRef(null)
 
   const ops = {}
-  if (commits) {
-    for (const c of commits) {
-      const op = c.operation || 'UNKNOWN'
-      ops[op] = (ops[op] || 0) + 1
-    }
+  for (const c of commits || []) {
+    const op = c.operation || 'UNKNOWN'
+    ops[op] = (ops[op] || 0) + 1
   }
   const labels = Object.keys(ops)
   const values = Object.values(ops)
   const colors = labels.map(l => opStyle(l).color)
 
   useEffect(() => {
-    if (!commits || !ref.current) return
-    if (chartRef.current) chartRef.current.destroy()
-    chartRef.current = new Chart(ref.current, {
+    if (!commits || !canvasRef.current) return
+    const chart = new Chart(canvasRef.current, {
       type: 'doughnut',
       data: {
         labels,
@@ -97,7 +90,7 @@ export function OpsChart({ commits }) {
         plugins: { legend: { display: false } },
       }
     })
-    return () => chartRef.current?.destroy()
+    return () => chart.destroy()
   }, [commits])
 
   return (
@@ -105,7 +98,7 @@ export function OpsChart({ commits }) {
       <div style={s.cardTitle}>◈ operations breakdown</div>
       <div style={{ display: 'flex', gap: 14, alignItems: 'center' }}>
         <div style={{ position: 'relative', height: 120, width: 120, flexShrink: 0 }}>
-          <canvas ref={ref} role="img" aria-label="Operations breakdown">Operations.</canvas>
+          <canvas ref={canvasRef} role="img" aria-label="Operations breakdown">Operations.</canvas>
         </div>
         <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
           {labels.map((l, i) => (
@@ -123,27 +116,27 @@ export function OpsChart({ commits }) {
   )
 }
 
+/** The size ranges of the files API, by their key in size_buckets. */
+const SIZE_BUCKETS = [
+  { label: '< 1 MB', key: '<1MB', color: 'var(--amber)' },
+  { label: '1–10 MB', key: '1-10MB', color: 'var(--amber)' },
+  { label: '10–64 MB', key: '10-64MB', color: 'var(--teal)' },
+  { label: '64–128 MB', key: '64-128MB', color: 'var(--green)' },
+  { label: '> 128 MB', key: '>128MB', color: 'var(--green)' },
+]
+
 export function FileSizeChart({ filesData }) {
-  const buckets = filesData?.size_buckets || {}
-  const entries = [
-    { label: '< 1 MB', key: '<1MB', warn: true },
-    { label: '1–10 MB', key: '1-10MB', warn: true },
-    { label: '10–64 MB', key: '10-64MB' },
-    { label: '64–128 MB', key: '64-128MB', good: true },
-    { label: '> 128 MB', key: '>128MB', good: true },
-  ]
-  const total = Object.values(buckets).reduce((a, b) => a + b, 0) || 1
+  const counts = filesData?.size_buckets || {}
+  const total = Object.values(counts).reduce((a, b) => a + b, 0)
 
   return (
     <div data-testid="file-sizes" style={s.card}>
       <div style={s.cardTitle}>◈ file size distribution</div>
-      {entries.map(e => {
-        const count = buckets[e.key] || 0
-        const pct = total ? Math.round(count / total * 100) : 0
-        const color = e.good ? 'var(--green)' : e.warn ? 'var(--amber)' : 'var(--teal)'
+      {SIZE_BUCKETS.map(({ label, key, color }) => {
+        const pct = total ? Math.round((counts[key] || 0) / total * 100) : 0
         return (
-          <div key={e.key} style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 6 }}>
-            <div style={{ width: 72, fontSize: 11, color: 'var(--muted)', fontFamily: 'var(--font-sans)', flexShrink: 0 }}>{e.label}</div>
+          <div key={key} style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 6 }}>
+            <div style={{ width: 72, fontSize: 11, color: 'var(--muted)', fontFamily: 'var(--font-sans)', flexShrink: 0 }}>{label}</div>
             <div style={{ flex: 1, height: 7, background: 'var(--surface2)', borderRadius: 999, overflow: 'hidden' }}>
               <div style={{ width: `${pct}%`, height: '100%', background: color, borderRadius: 999, transition: 'width 0.4s' }} />
             </div>

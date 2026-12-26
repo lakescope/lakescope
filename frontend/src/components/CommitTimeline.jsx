@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react'
-import { s, OpBadge, Spinner, ErrorBox, fmtTs, fmt } from './ui.jsx'
+import { s, OpBadge, Spinner, ErrorBox, fmtBytes, fmtDuration, fmtRows, fmtTs } from './ui.jsx'
+import { filterCommits } from '../commits.js'
 
 const OPS = ['ALL', 'WRITE', 'MERGE', 'DELETE', 'OPTIMIZE', 'VACUUM END', 'ADD COLUMNS']
 
@@ -8,9 +9,7 @@ const PAGE_SIZE = 10
 export default function CommitTimeline({ commits, loading, error, selectedV, onSelect, filter, onFilterChange }) {
   const [page, setPage] = useState(0)
 
-  const filtered = !commits ? [] :
-    filter === 'ALL' ? commits : commits.filter(c => c.operation?.toUpperCase().includes(filter))
-
+  const filtered = filterCommits(commits || [], filter)
   const totalPages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE))
   const safePage = Math.min(page, totalPages - 1)
   const visible = filtered.slice(safePage * PAGE_SIZE, (safePage + 1) * PAGE_SIZE)
@@ -119,7 +118,6 @@ function CommitRow({ c, selected, onSelect }) {
         display: 'grid', gridTemplateColumns: '52px 1fr auto',
         gap: 10,
         padding: selected ? '9px 8px 9px 5px' : '9px 8px',
-        paddingLeft: selected ? '5px' : '8px',
         cursor: 'pointer',
         borderBottom: '0.5px solid var(--border)',
         borderLeft: selected ? '3px solid var(--teal)' : '3px solid transparent',
@@ -149,19 +147,19 @@ function CommitRow({ c, selected, onSelect }) {
           {(c.user || 'unknown').slice(0, 40)}
         </div>
         <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
-          {c.num_added_files != null && c.num_added_files > 0 &&
+          {c.num_added_files > 0 &&
             <Pill v={`+${c.num_added_files} files`} color="var(--green)" />}
-          {c.num_removed_files != null && c.num_removed_files > 0 &&
+          {c.num_removed_files > 0 &&
             <Pill v={`-${c.num_removed_files} files`} color="var(--red)" />}
-          {c.num_output_rows != null && c.num_output_rows > 0 &&
-            <Pill v={`+${fmt(c.num_output_rows, { rows: true })} rows`} color="var(--blue)" />}
-          {c.num_deleted_rows != null && c.num_deleted_rows > 0 &&
-            <Pill v={`-${fmt(c.num_deleted_rows, { rows: true })} rows`} color="var(--red)" />}
+          {c.num_output_rows > 0 &&
+            <Pill v={`+${fmtRows(c.num_output_rows)} rows`} color="var(--blue)" />}
+          {c.num_deleted_rows > 0 &&
+            <Pill v={`-${fmtRows(c.num_deleted_rows)} rows`} color="var(--red)" />}
         </div>
       </div>
       <div style={{ textAlign: 'right', fontSize: 11, fontFamily: 'var(--font-mono)', color: 'var(--muted)' }}>
-        {c.size_bytes ? fmt(c.size_bytes, { bytes: true }) : '—'}<br />
-        {c.execution_time_ms ? (c.execution_time_ms / 1000).toFixed(1) + 's' : '—'}
+        {c.size_bytes ? fmtBytes(c.size_bytes) : '—'}<br />
+        {fmtDuration(c.execution_time_ms)}
       </div>
     </div>
   )

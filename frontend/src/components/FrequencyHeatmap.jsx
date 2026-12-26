@@ -17,21 +17,9 @@ function getLevel(count) {
   return 4
 }
 
-function fmtRelative(ts) {
-  if (!ts) return null
-  const diff = Date.now() - ts
-  const mins = Math.floor(diff / 60_000)
-  const hours = Math.floor(diff / 3_600_000)
-  const days = Math.floor(diff / 86_400_000)
-  if (mins < 60) return `${mins}m ago`
-  if (hours < 24) return `${hours}h ago`
-  if (days < 30) return `${days}d ago`
-  return `${Math.floor(days / 30)}mo ago`
-}
-
 /** Group commits into weeks of UTC days, the same days as the timestamps in the timeline. */
 function buildHeatmap(commits) {
-  if (!commits || !commits.length) return { grid: [], months: [], totalCommits: 0, activeDays: 0 }
+  if (!commits?.length) return { grid: [], months: [], totalCommits: 0, activeDays: 0 }
 
   const counts = {}
   for (const c of commits) {
@@ -76,9 +64,7 @@ function buildHeatmap(commits) {
     weeks.push(week)
   }
 
-  const activeDays = Object.values(counts).filter(v => v > 0).length
-
-  return { grid: weeks, months: monthLabels, totalCommits: commits.length, activeDays }
+  return { grid: weeks, months: monthLabels, totalCommits: commits.length, activeDays: Object.keys(counts).length }
 }
 
 export default function FrequencyHeatmap({ commits }) {
@@ -142,7 +128,7 @@ export default function FrequencyHeatmap({ commits }) {
                     width: 12, height: 12, borderRadius: 2,
                     background: cell.date ? LEVELS[getLevel(cell.count)] : 'transparent',
                     border: cell.date ? '1px solid rgba(255,255,255,0.05)' : 'none',
-                    cursor: cell.date ? 'default' : 'default',
+                    cursor: 'default',
                     transition: 'transform 0.1s',
                     flexShrink: 0,
                   }}
@@ -179,21 +165,4 @@ export default function FrequencyHeatmap({ commits }) {
       )}
     </div>
   )
-}
-
-export function freshnessInfo(history) {
-  if (!history || !history.length) return null
-  const dataOps = new Set(['WRITE', 'MERGE', 'DELETE', 'CREATE TABLE', 'CREATE OR REPLACE TABLE'])
-  // A commit that was not read, or does not say what it did, may be the latest write. Then the freshness is unknown
-  const unknownOps = new Set(['NOT READ', 'UNKNOWN'])
-  const last = history.find(c => dataOps.has(c.operation) || unknownOps.has(c.operation)) || history[0]
-  if (!last?.timestamp || unknownOps.has(last.operation)) return null
-  const ts = last.timestamp
-  const diff = Date.now() - ts
-  const days = Math.floor(diff / 86_400_000)
-  return {
-    label: fmtRelative(ts),
-    accent: diff < 86_400_000 ? 'var(--green)' : diff < 7 * 86_400_000 ? undefined : 'var(--red)',
-    days,
-  }
 }
