@@ -1,14 +1,16 @@
-import os
 import logging
 import mimetypes
+import os
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Annotated, Callable, Optional, TypeVar
+
 import boto3
 from botocore.config import Config as BotoConfig
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.staticfiles import StaticFiles
+
 from lakescope import __version__, local_paths, logs
 from lakescope.delta_reader import (
     S3_CLIENT_CONFIG,
@@ -18,7 +20,6 @@ from lakescope.delta_reader import (
     is_s3_unreachable,
 )
 from lakescope.local_paths import NotADeltaTable, PathNotAllowed
-from lakescope.snapshots import SnapshotStore, parse_max_tables
 from lakescope.s3_paths import (
     BucketNotAllowed,
     InvalidPath,
@@ -26,6 +27,7 @@ from lakescope.s3_paths import (
     split_s3_uri,
     validate_table_uri,
 )
+from lakescope.snapshots import SnapshotStore, parse_max_tables
 
 logs.configure(logging.INFO)
 log = logging.getLogger("main")
