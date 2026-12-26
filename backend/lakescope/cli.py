@@ -96,6 +96,7 @@ def _listen(port: Optional[int]) -> socket.socket:
 
 
 def _serve(table: str, local_root: Optional[Path], port: Optional[int], open_browser: bool) -> None:
+    """Serve the UI and the API until the process is stopped."""
     # Imported here, because it is slow and not needed for --help or a wrong path
     import uvicorn
 
@@ -154,15 +155,15 @@ def _run_mcp(args: argparse.Namespace) -> None:
             failure of that task. A normal exit would wait for the thread that reads standard input, which only
             ends when the assistant closes it.
             """
-            for name in _stop_signals(is_mcp=True):
-                signal.signal(name, signal.SIG_IGN)  # a second signal must not interrupt this
+            for stop_signal in _stop_signals(is_mcp=True):
+                signal.signal(stop_signal, signal.SIG_IGN)  # a second signal must not interrupt this
             try:
                 found.__exit__(None, None, None)
             finally:
                 os._exit(128 + number)
 
-        for name in _stop_signals(is_mcp=True):
-            signal.signal(name, stop)
+        for stop_signal in _stop_signals(is_mcp=True):
+            signal.signal(stop_signal, stop)
         mcp_server.serve(table, is_local=local_root is not None)
 
 
@@ -179,8 +180,8 @@ def main() -> None:
     # standard output carries the protocol
     logs.configure(logging.WARNING)
     # Exit normally when stopped or when the terminal closes, so that the demo tables are removed
-    for name in _stop_signals(is_mcp):
-        signal.signal(name, lambda number, _: sys.exit(128 + number))
+    for stop_signal in _stop_signals(is_mcp):
+        signal.signal(stop_signal, lambda number, _: sys.exit(128 + number))
     try:
         (_run_mcp if is_mcp else _run)(args)
     except (UsageError, InvalidPath) as e:
