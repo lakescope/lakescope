@@ -17,6 +17,7 @@ from lakescope.delta_reader import (
     CommitTooLarge,
     DeltaReader,
     NoCredentials,
+    is_failure,
     is_s3_unreachable,
 )
 from lakescope.local_paths import NotADeltaTable, PathNotAllowed
@@ -38,7 +39,7 @@ AWS_REGION = os.getenv("AWS_REGION")
 ALLOWED_BUCKETS = parse_allowed_buckets(os.getenv("ALLOWED_BUCKETS"))
 # Host names the API answers to, without ports. Loopback names always work (healthcheck, local proxy).
 ALLOWED_HOSTS = ["localhost", "127.0.0.1"] + [
-    h.strip() for h in os.getenv("ALLOWED_HOSTS", "").split(",") if h.strip()
+    host.strip() for host in os.getenv("ALLOWED_HOSTS", "").split(",") if host.strip()
 ]
 
 # Loaded tables, shared by the requests of a page view
@@ -68,6 +69,7 @@ log.info(
 
 
 def make_reader(path: str) -> DeltaReader:
+    """A reader for the table at path, or for the default table if path is empty. Raises if path is not allowed."""
     # Validated on every request, before anything is taken from SNAPSHOTS
     resolved = path or DEFAULT_TABLE_PATH
     if not resolved:
@@ -88,8 +90,7 @@ def _respond(action: str, fn: Callable[[], T]) -> T:
     except (CommitTooLarge, NoCredentials) as e:
         raise HTTPException(status_code=500, detail=str(e))
     except BaseException as e:
-        # Panics in delta-rs derive from BaseException and have no importable class
-        if not isinstance(e, Exception) and type(e).__name__ != "PanicException":
+        if not is_failure(e):
             raise
         log.exception("%s failed", action)
         if is_s3_unreachable(e):
@@ -185,7 +186,7 @@ def _list_folders(s3, bucket: str, key_prefix: str) -> tuple[list[str], bool]:
     folders: list[str] = []
     pages = s3.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=key_prefix, Delimiter="/")
     for number, page in enumerate(pages, start=1):
-        folders += [cp["Prefix"] for cp in page.get("CommonPrefixes", [])]
+        folders += [common["Prefix"] for common in page.get("CommonPrefixes", [])]
         if len(folders) > MAX_BROWSE_FOLDERS:
             return folders[:MAX_BROWSE_FOLDERS], True
         if number == MAX_BROWSE_PAGES:
@@ -193,25 +194,28 @@ def _list_folders(s3, bucket: str, key_prefix: str) -> tuple[list[str], bool]:
     return folders, False
 
 
+def _browse_client():
+    """An S3 client for browsing. Without keys in the environment, boto3 looks for credentials itself."""
+    config = S3_CLIENT_CONFIG.merge(BotoConfig(max_pool_connections=BROWSE_CHECKS))
+    credentials = {}
+    access_key = os.getenv("AWS_ACCESS_KEY_ID")
+    secret_key = os.getenv("AWS_SECRET_ACCESS_KEY")
+    if access_key and secret_key:
+        credentials = {
+            "aws_access_key_id": access_key,
+            "aws_secret_access_key": secret_key,
+            "aws_session_token": os.getenv("AWS_SESSION_TOKEN") or None,
+        }
+    return boto3.client("s3", region_name=AWS_REGION or "us-east-1", config=config, **credentials)
+
+
 def _browse(prefix: str) -> dict:
+    """List the folders and tables directly under an S3 prefix. local_paths.browse does the same on disk."""
     bucket, key_prefix = split_s3_uri(prefix.strip(), ALLOWED_BUCKETS)
     if key_prefix and not key_prefix.endswith("/"):
         key_prefix += "/"
 
-    access_key = os.getenv("AWS_ACCESS_KEY_ID")
-    secret_key = os.getenv("AWS_SECRET_ACCESS_KEY")
-    token = os.getenv("AWS_SESSION_TOKEN")
-    region = AWS_REGION or "us-east-1"
-
-    config = S3_CLIENT_CONFIG.merge(BotoConfig(max_pool_connections=BROWSE_CHECKS))
-    s3_kwargs: dict = {"region_name": region, "config": config}
-    if access_key and secret_key:
-        s3_kwargs["aws_access_key_id"] = access_key
-        s3_kwargs["aws_secret_access_key"] = secret_key
-        if token:
-            s3_kwargs["aws_session_token"] = token
-
-    s3 = boto3.client("s3", **s3_kwargs)
+    s3 = _browse_client()
     folders, truncated = _list_folders(s3, bucket, key_prefix)
     tables = _find_tables(s3, bucket, [key_prefix, *folders])
     is_table = key_prefix in tables
