@@ -11,6 +11,7 @@ from collections.abc import Callable, Iterator
 from concurrent.futures import Future
 from dataclasses import dataclass
 from typing import Any, Generic, Optional, TypeVar
+from weakref import WeakValueDictionary
 
 log = logging.getLogger("snapshots")
 
@@ -35,7 +36,7 @@ class Once(Generic[T]):
     """A value that is worked out when first needed. Threads that need it meanwhile share the result or error."""
 
     def __init__(self, make: Callable[[], T]):
-        self._make = make
+        self._make: Optional[Callable[[], T]] = make
         self._lock = threading.Lock()
         self._result: Optional[Future] = None
 
@@ -47,7 +48,14 @@ class Once(Generic[T]):
                     self._result.set_result(self._make())
                 except BaseException as e:  # panics in delta-rs are not an Exception
                     self._result.set_exception(e)
+                self._make = None  # it can hold on to much more than the value
         return self._result.result()
+
+    def failed(self, is_failure: Callable[[T], bool]) -> bool:
+        """Whether working it out ended with an error, or with a value that counts as one."""
+        result = self._result
+        return result is not None and result.done() and (
+            result.exception() is not None or is_failure(result.result()))
 
 
 class SharedList(Generic[T]):
@@ -120,6 +128,9 @@ class SnapshotStore:
         self._held: OrderedDict[str, _Held] = OrderedDict()  # least recently used first
         self._loading: dict[str, Future] = {}
         self._timer: Optional[threading.Timer] = None
+        # What is known of the logs of tables, by path. Only as long as a snapshot uses it, held here or by a request,
+        # so max_tables does not limit it
+        self.logs: WeakValueDictionary[str, Any] = WeakValueDictionary()
 
     def get(self, key: str, load: Callable[[Optional[Any]], T]) -> T:
         """Return the snapshot for key, calling load if there is none or it may be out of date.
@@ -175,6 +186,7 @@ class SnapshotStore:
     def clear(self) -> None:
         with self._lock:
             self._held.clear()
+            self.logs.clear()
 
     def __len__(self) -> int:
         with self._lock:

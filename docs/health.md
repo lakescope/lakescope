@@ -56,6 +56,8 @@ At most 64 MiB of a commit file is read. If that is not enough to find out what 
 
 In fallback mode, the schema, partition columns and table properties are those of the newest commit that sets them. LakeScope reads the log back from the current version, 32 commits at a time, until it finds that commit, whether it is before or after the last checkpoint. For a table that never changed them, that is commit 0. Each commit is one S3 request; the newest 1,000 are shared with the health check and the history, which need them as well.
 
+A search of a long log can take most of a minute. Page views of the same table share it, also after a reload: a later view only reads the commits that were added since. The search stops when the last of these pages is closed or the last assistant's call is cancelled. If the table is opened again while it is still [in memory](configuration.md#loaded-tables), the search goes on where it stopped.
+
 The metadata is [reported as unknown](api.md#unknown-metadata), with the reason, if the search does not get that far:
 
 - a commit on the way is not in the log, such as after old log files were cleaned up, or is damaged or larger than 64 MiB

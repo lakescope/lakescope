@@ -24,11 +24,22 @@ Environment variables and the limits on what LakeScope reads and answers.
 The panels of a page share one loaded copy of the table, so they show the same version and S3 is read once. LakeScope keeps the most recently used tables in memory:
 
 - **For 5 seconds**, requests get the loaded copy as it is. Pressing refresh within that time can show the same data again, without a commit that was just added.
-- **After that**, the next request looks for new commits and reads only those. The whole table is loaded again if it was replaced, if the AWS credentials changed, or if the new commits cannot be added. A table whose checkpoint cannot be read is always loaded again.
+- **After that**, the next request looks for new commits and reads only those. The whole table is loaded again if it was replaced, if the AWS credentials changed, or if the new commits cannot be added. A table whose checkpoint cannot be read is always loaded again, but commits that were already read from its log are not.
 - **After 5 minutes** without use, the copy is removed from memory.
 - **Errors** are not kept: the next page view tries again. If S3 does not answer, the loaded copy stays in memory but is not shown until LakeScope could check for new commits.
 
-A loaded table takes memory for each of its data files: about 150 MB for 100,000 files in one measurement, with statistics for 10 columns. For very large tables, lower `MAX_CACHED_TABLES`. With `0`, every panel loads the table for itself, which needs more requests, and more memory while a page loads.
+A loaded table takes memory for each of its data files: about 150 MB for 100,000 files in one measurement, with statistics for 10 columns. For very large tables, lower `MAX_CACHED_TABLES`. With `0`, every panel loads the table for itself, which needs more requests, and more memory while a page loads. The [search for the metadata](health.md#large-tables) of a table whose checkpoint cannot be read is shared even then, but nothing is kept after it.
+
+### Slow tables
+
+A table that takes long to read does not keep others waiting:
+
+- **`/health`** always answers, and browsing does not depend on tables.
+- **For one table**, up to 4 requests to the same endpoint run at a time. More wait for their turn.
+- **For all tables together**, up to 400 requests run at a time, so at least 20 slow tables with any number of page views do not affect others. Beyond that, requests for tables wait until another one is done.
+- **Searches for metadata** read up to 512 commits at a time, 32 per table. With more than 16 tables they take turns. Many searches at once also slow each other down, so that a long one can reach its [limit of 60 seconds](health.md#large-tables): in one measurement with 10,000 commits per table, 8 searches were finished in time and 16 were not.
+
+When a page is closed, requests that are still waiting for its table end.
 
 ### Access limits
 

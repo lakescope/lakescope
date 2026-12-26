@@ -17,7 +17,6 @@ from pathlib import Path
 from typing import Any, Optional
 
 import anyio
-import anyio.to_thread
 from botocore.exceptions import (
     ClientError,
     CredentialRetrievalError,
@@ -38,6 +37,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from lakescope import __version__, logs
 from lakescope import main as server
 from lakescope.delta_reader import MAX_HISTORY_COMMITS, DeltaReader
+from lakescope.searches import run_while_wanted
 
 log = logging.getLogger("mcp_server")
 
@@ -592,8 +592,8 @@ def make_server(table: str) -> Server:
         tool = TOOLS.get(params.name)
         if tool is None:
             raise MCPError(types.INVALID_PARAMS, "Unknown tool")
-        # In a thread, because the reader blocks
-        answer = await anyio.to_thread.run_sync(_call, table, tool, params.arguments or {})
+        # In a thread, because the reader blocks. It stops if the assistant cancels the call or closes the connection
+        answer = await run_while_wanted(lambda: _call(table, tool, params.arguments or {}))
         if isinstance(answer, _Failure):
             content = [types.TextContent(type="text", text=_sendable(answer.message))]
             return types.CallToolResult(content=content, is_error=True)
