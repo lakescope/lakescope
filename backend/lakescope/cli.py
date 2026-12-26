@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Optional
 from urllib.parse import urlencode
 
-from lakescope import __version__
+from lakescope import __version__, logs
 from lakescope.local_paths import is_table
 from lakescope.s3_paths import InvalidPath, validate_table_uri
 
@@ -177,7 +177,7 @@ def main() -> None:
     args = _mcp_parser().parse_args(sys.argv[2:]) if is_mcp else _parser().parse_args()
     # Before the server module sets its own, more detailed level. Logs go to standard error: with mcp,
     # standard output carries the protocol
-    logging.basicConfig(level=logging.WARNING, format="%(levelname)s  %(name)s  %(message)s")
+    logs.configure(logging.WARNING)
     # Exit normally when stopped or when the terminal closes, so that the demo tables are removed
     for name in _stop_signals(is_mcp):
         signal.signal(name, lambda number, _: sys.exit(128 + number))

@@ -576,8 +576,6 @@ def make_server(table: str) -> Server:
 
 def serve(table: str, is_local: bool) -> None:
     """Answer an assistant until it closes standard input. Logs go to standard error."""
-    for handler in logging.getLogger().handlers:
-        handler.setFormatter(logs.LogFormatter("%(levelname)s  %(name)s  %(message)s"))
     # Only the table itself, also for the sample tables
     server.LOCAL_ROOT = Path(table) if is_local else None
     mcp = make_server(table)

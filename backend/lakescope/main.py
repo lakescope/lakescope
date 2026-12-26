@@ -9,7 +9,7 @@ from botocore.config import Config as BotoConfig
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.staticfiles import StaticFiles
-from lakescope import __version__, local_paths
+from lakescope import __version__, local_paths, logs
 from lakescope.delta_reader import (
     S3_CLIENT_CONFIG,
     CommitTooLarge,
@@ -27,7 +27,7 @@ from lakescope.s3_paths import (
     validate_table_uri,
 )
 
-logging.basicConfig(level=logging.INFO, format="%(levelname)s  %(name)s  %(message)s")
+logs.configure(logging.INFO)
 log = logging.getLogger("main")
 
 DEFAULT_TABLE_PATH = os.getenv("DELTA_TABLE_PATH", "")
