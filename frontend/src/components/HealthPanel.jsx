@@ -1,55 +1,76 @@
 import React from 'react'
-import { s, Spinner, fmtTs, fmt } from './ui.jsx'
+import { s, Spinner, fmtTs } from './ui.jsx'
 import Findings from './Findings.jsx'
 
+const plural = (count, noun) => `${count} ${noun}${count === 1 ? '' : 's'}`
+
+/** What to show about the last checkpoint. isOk is false if it is overdue or unknown. */
+function describeCheckpoint(health) {
+  const { last_checkpoint_version: version, versions_since_checkpoint: since } = health
+  if (!health.checkpoint_known) {
+    return {
+      value: 'unknown', sub: 'could not be determined', accent: 'var(--amber)', isOk: false, status: 'checkpoint unknown',
+    }
+  }
+  const isOk = since <= health.checkpoint_interval
+  if (version == null) {
+    return {
+      value: 'none', sub: plural(since, 'commit'), accent: isOk ? 'var(--text)' : 'var(--amber)',
+      isOk, status: isOk ? 'no checkpoint due yet' : 'checkpoint lag',
+    }
+  }
+  return {
+    value: `v${version}`, sub: `${plural(since, 'version')} ago`, accent: isOk ? 'var(--green)' : 'var(--amber)',
+    isOk, status: isOk ? 'checkpoints healthy' : 'checkpoint lag',
+  }
+}
+
+/**
+ * What to show if a VACUUM or OPTIMIZE is not among the commits searched. The backend searches only the
+ * newest commits, and cannot read all of them, so "not found" is not always "never".
+ */
+function describeMissing({ commits_searched, commits_skipped, commits_without_info, current_version }) {
+  // Any of these commits may be the VACUUM or OPTIMIZE that was not found
+  if (commits_skipped > 0 || commits_without_info > 0) {
+    return { optimize: 'not found', vacuum: 'not found', vacuumStatus: 'vacuum not found' }
+  }
+  if (commits_searched != null && current_version >= commits_searched) {
+    const notFound = `not in last ${commits_searched}`
+    return { optimize: notFound, vacuum: notFound, vacuumStatus: `no vacuum in last ${commits_searched} commits` }
+  }
+  // Spark often leaves VACUUM out of the log, so a missing entry is not a problem to report
+  return { optimize: 'never', vacuum: 'not in log', vacuumStatus: 'no vacuum in log' }
+}
+
 export default function HealthPanel({ health, loading, error }) {
-  if (loading) return <div style={s.card}><div style={s.cardTitle}>◈ table health</div><Spinner /></div>
-  if (error) return <div style={s.card}><div style={s.cardTitle}>◈ table health</div><div style={{ color: 'var(--red)', fontSize: 12 }}>⚠ {error}</div></div>
+  if (loading) return <Panel><Spinner /></Panel>
+  if (error) return <Panel><div style={{ color: 'var(--red)', fontSize: 12 }}>⚠ {error}</div></Panel>
   if (!health) return null
 
-  const { last_vacuum, last_optimize, last_checkpoint_version, current_version, versions_since_checkpoint, checkpoint_interval, checkpoint_known, last_schema_change, commits_searched, commits_skipped, commits_without_info } = health
-
-  // The backend searches only the newest commits, so "not found" is not always "never"
-  const partialSearch = commits_searched != null && current_version >= commits_searched
-  // Any of these commits may be the VACUUM or OPTIMIZE that was not found
-  const incomplete = commits_skipped > 0 || commits_without_info > 0
-  const notFound = incomplete ? 'not found' : partialSearch ? `not in last ${commits_searched}` : 'never'
-
-  const noCheckpoint = checkpoint_known && last_checkpoint_version == null
-  const checkpointLag = checkpoint_known && versions_since_checkpoint > checkpoint_interval
-  const checkpointOk = checkpoint_known && !checkpointLag
-  const checkpointLabel = !checkpoint_known ? 'checkpoint unknown'
-    : checkpointLag ? 'checkpoint lag'
-    : noCheckpoint ? 'no checkpoint due yet'
-    : 'checkpoints healthy'
-  // Spark often leaves VACUUM out of the log, so a missing entry is not a problem to report
-  const [vacuumMissing, vacuumMissingLabel] = incomplete ? ['not found', 'vacuum not found']
-    : partialSearch ? [notFound, `no vacuum in last ${commits_searched} commits`]
-    : ['not in log', 'no vacuum in log']
+  const { current_version, last_vacuum, last_optimize, last_schema_change, commits_skipped, commits_without_info } = health
+  const checkpoint = describeCheckpoint(health)
+  const missing = describeMissing(health)
 
   return (
-    <div style={s.card}>
-      <div style={s.cardTitle}>◈ table health</div>
-
+    <Panel>
       <Findings findings={health.findings} notEvaluated={health.not_evaluated} />
 
       <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8, marginBottom: 12 }}>
         <SmallMetric label="current version" value={`v${current_version}`} />
         <SmallMetric
           label="last checkpoint"
-          value={!checkpoint_known ? 'unknown' : noCheckpoint ? 'none' : `v${last_checkpoint_version}`}
-          sub={!checkpoint_known ? 'could not be determined'
-            : `${versions_since_checkpoint} ${noCheckpoint ? 'commit' : 'version'}${versions_since_checkpoint === 1 ? '' : 's'}${noCheckpoint ? '' : ' ago'}`}
-          accent={!checkpointOk ? 'var(--amber)' : noCheckpoint ? 'var(--text)' : 'var(--green)'}
+          value={checkpoint.value}
+          sub={checkpoint.sub}
+          accent={checkpoint.accent}
         />
         <SmallMetric
           label="last vacuum"
-          value={last_vacuum ? `v${last_vacuum.version}` : vacuumMissing}
+          value={last_vacuum ? `v${last_vacuum.version}` : missing.vacuum}
           sub={last_vacuum ? fmtTs(last_vacuum.timestamp) : ''}
         />
         <SmallMetric
           label="last optimize"
-          value={last_optimize ? `v${last_optimize.version}` : notFound}
+          value={last_optimize ? `v${last_optimize.version}` : missing.optimize}
           sub={last_optimize ? fmtTs(last_optimize.timestamp) : ''}
         />
       </div>
@@ -61,15 +82,13 @@ export default function HealthPanel({ health, loading, error }) {
       )}
 
       {commits_skipped > 0 && (
-        <div style={{ fontSize: 11, color: 'var(--amber)', marginBottom: 8 }}>
-          ⚑ {commits_skipped} commit{commits_skipped === 1 ? '' : 's'} too large to read, so results may be out of date
-        </div>
+        <Warning>{plural(commits_skipped, 'commit')} too large to read, so results may be out of date</Warning>
       )}
 
       {commits_without_info > 0 && (
-        <div style={{ fontSize: 11, color: 'var(--amber)', marginBottom: 8 }}>
-          ⚑ {commits_without_info} commit{commits_without_info === 1 ? ' does' : 's do'} not say what {commits_without_info === 1 ? 'it' : 'they'} did, so results may be out of date
-        </div>
+        <Warning>
+          {plural(commits_without_info, 'commit')} {commits_without_info === 1 ? 'does not say what it' : 'do not say what they'} did, so results may be out of date
+        </Warning>
       )}
 
       {last_vacuum?.metrics && Object.keys(last_vacuum.metrics).length > 0 && (
@@ -90,14 +109,29 @@ export default function HealthPanel({ health, loading, error }) {
       )}
 
       <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-        <StatusPill ok={checkpointOk} warn={!checkpointOk} label={checkpointLabel} />
-        <StatusPill ok={!!last_vacuum} label={last_vacuum ? 'vacuum has run' : vacuumMissingLabel} />
-        {last_optimize && <StatusPill ok label="optimize has run" />}
+        <StatusPill tone={checkpoint.isOk ? 'good' : 'warning'} label={checkpoint.status} />
+        {last_vacuum
+          ? <StatusPill tone="good" label="vacuum has run" />
+          : <StatusPill tone="neutral" label={missing.vacuumStatus} />}
+        {last_optimize && <StatusPill tone="good" label="optimize has run" />}
         {last_schema_change &&
-          <StatusPill ok={false} warn label={`schema changed v${last_schema_change.version}`} />}
+          <StatusPill tone="warning" label={`schema changed v${last_schema_change.version}`} />}
       </div>
+    </Panel>
+  )
+}
+
+function Panel({ children }) {
+  return (
+    <div style={s.card}>
+      <div style={s.cardTitle}>◈ table health</div>
+      {children}
     </div>
   )
+}
+
+function Warning({ children }) {
+  return <div style={{ fontSize: 11, color: 'var(--amber)', marginBottom: 8 }}>⚑ {children}</div>
 }
 
 function SmallMetric({ label, value, sub, accent }) {
@@ -123,19 +157,28 @@ function SmallMetric({ label, value, sub, accent }) {
   )
 }
 
-/** Green if ok, amber if warn, otherwise neutral. */
-function StatusPill({ ok, warn, label }) {
-  const color = warn ? 'var(--amber)' : ok ? 'var(--green)' : 'var(--muted2)'
-  const bg = warn ? 'var(--amber-dim)' : ok ? 'var(--green-dim)' : 'var(--gray-dim)'
-  const icon = warn ? '⚑' : ok ? '✓' : '–'
-  const shadow = warn ? 'var(--shadow-glow-amber)' : ok ? 'var(--shadow-glow-green)' : 'none'
-  const borderColor = warn ? 'rgba(251,191,36,0.4)' : ok ? 'rgba(74,222,128,0.4)' : 'var(--border)'
+const TONES = {
+  good: {
+    icon: '✓', color: 'var(--green)', background: 'var(--green-dim)',
+    boxShadow: 'var(--shadow-glow-green)', borderColor: 'rgba(74,222,128,0.4)',
+  },
+  warning: {
+    icon: '⚑', color: 'var(--amber)', background: 'var(--amber-dim)',
+    boxShadow: 'var(--shadow-glow-amber)', borderColor: 'rgba(251,191,36,0.4)',
+  },
+  neutral: {
+    icon: '–', color: 'var(--muted2)', background: 'var(--gray-dim)', boxShadow: 'none', borderColor: 'var(--border)',
+  },
+}
+
+function StatusPill({ tone, label }) {
+  const { icon, color, background, boxShadow, borderColor } = TONES[tone]
   return (
     <span style={{
-      fontSize: 11, padding: '3px 9px', background: bg, color,
+      fontSize: 11, padding: '3px 9px', background, color,
       borderRadius: 99, fontFamily: 'var(--font-sans)',
       fontWeight: 500,
-      boxShadow: shadow,
+      boxShadow,
       border: '1px solid ' + borderColor,
     }}>
       {icon} {label}

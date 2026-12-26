@@ -2,6 +2,28 @@ import React, { useState, useEffect } from 'react'
 
 const isS3 = (path) => path.startsWith('s3://')
 
+/**
+ * The folders on the way to prefix, starting at s3:// or at the opened local folder.
+ * One with an empty path cannot be opened.
+ */
+function breadcrumbs(prefix, localRoot) {
+  let path, crumbs
+  if (isS3(prefix)) {
+    path = 's3://'
+    crumbs = [{ label: path, path: '' }]
+  } else if (localRoot && prefix.startsWith(localRoot)) {
+    path = localRoot
+    crumbs = [{ label: localRoot.split('/').filter(Boolean).pop() || '/', path }]
+  } else {
+    return [{ label: prefix, path: '' }]
+  }
+  for (const folder of prefix.slice(path.length).split('/').filter(Boolean)) {
+    path += folder + '/'
+    crumbs.push({ label: folder, path })
+  }
+  return crumbs
+}
+
 export default function S3Sidebar({ currentPath, onSelect, onClose }) {
   const openedLocal = !!currentPath && !isS3(currentPath)
   const [inputVal, setInputVal] = useState(() =>
@@ -14,17 +36,17 @@ export default function S3Sidebar({ currentPath, onSelect, onClose }) {
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState(null)
 
-  const browse = async (p) => {
+  const browse = async (newPrefix) => {
     setLoading(true)
     setError(null)
     try {
-      const res = await fetch(`/api/browse?prefix=${encodeURIComponent(p)}`)
+      const res = await fetch(`/api/browse?prefix=${encodeURIComponent(newPrefix)}`)
       if (!res.ok) throw new Error(await res.text())
-      const d = await res.json()
-      setData(d)
-      setPrefix(d.prefix)
-      setInputVal(d.prefix)
-      if (!p) setLocalRoot(d.prefix)
+      const listing = await res.json()
+      setData(listing)
+      setPrefix(listing.prefix)
+      setInputVal(listing.prefix)
+      if (!newPrefix) setLocalRoot(listing.prefix)
     } catch (e) {
       setError(e.message)
     } finally {
@@ -43,34 +65,12 @@ export default function S3Sidebar({ currentPath, onSelect, onClose }) {
   }
 
   const goUp = () => {
-    const p = prefix.replace(/\/$/, '')
-    const parent = p.substring(0, p.lastIndexOf('/') + 1)
+    const folder = prefix.replace(/\/$/, '')
+    const parent = folder.substring(0, folder.lastIndexOf('/') + 1)
     if (parent && parent !== 's3://') browse(parent)
   }
 
   const atTop = prefix === localRoot || /^s3:\/\/[^/]+\/$/.test(prefix)
-
-  const crumbs = () => {
-    if (!isS3(prefix)) {
-      if (!localRoot || !prefix.startsWith(localRoot)) return [{ label: prefix, path: '' }]
-      const result = [{ label: localRoot.split('/').filter(Boolean).pop() || '/', path: localRoot }]
-      let acc = localRoot
-      for (const part of prefix.slice(localRoot.length).split('/').filter(Boolean)) {
-        acc += part + '/'
-        result.push({ label: part, path: acc })
-      }
-      return result
-    }
-    const p = prefix.replace(/^s3:\/\//, '')
-    const parts = p.split('/').filter(Boolean)
-    const result = [{ label: 's3://', path: '' }]
-    let acc = ''
-    for (const part of parts) {
-      acc += part + '/'
-      result.push({ label: part, path: `s3://${acc}` })
-    }
-    return result
-  }
 
   const shortLabel = (full) => full.replace(prefix, '').replace(/\/$/, '') || full
   const isActive = (t) => t.replace(/\/$/, '') === (currentPath || '').replace(/\/$/, '')
@@ -140,7 +140,7 @@ export default function S3Sidebar({ currentPath, onSelect, onClose }) {
           display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 1,
           padding: '6px 12px 4px', flexShrink: 0,
         }}>
-          {crumbs().map((c, i) => (
+          {breadcrumbs(prefix, localRoot).map((c, i) => (
             <React.Fragment key={i}>
               {i > 0 && <span style={{ color: 'var(--border2)', fontSize: 10, margin: '0 1px' }}>/</span>}
               <button

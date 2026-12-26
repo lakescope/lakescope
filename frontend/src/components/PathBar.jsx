@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react'
-import { fmt } from './ui.jsx'
+import { fmtBytes } from './ui.jsx'
 
 export default function PathBar({ info, currentPath, onPathChange, onRefresh, onToggleSidebar, sidebarOpen, loading, inputRef }) {
   const [inputVal, setInputVal] = useState(currentPath || '')
@@ -83,7 +83,7 @@ export default function PathBar({ info, currentPath, onPathChange, onRefresh, on
       {info && <>
         <Pill label={`v${info.version}`} color="var(--teal)" />
         {info.num_files != null && <Pill label={`${info.num_files} files`} color="var(--blue)" />}
-        {info.total_size_bytes != null && <Pill label={fmt(info.total_size_bytes, { bytes: true })} color="var(--purple)" />}
+        {info.total_size_bytes != null && <Pill label={fmtBytes(info.total_size_bytes)} color="var(--purple)" />}
         {info.partition_columns?.length > 0 &&
           <Pill label={`partitioned by ${info.partition_columns.join(', ')}`} color="var(--amber)" />}
       </>}
