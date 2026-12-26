@@ -18,6 +18,7 @@ dependencies = [
     "boto3>=1.43.9",
     "deltalake>=1.5.1",
     "fastapi>=0.136.1",
+    "mcp>=2.4,<3", # a new major version renames what mcp_server.py uses
     "uvicorn[standard]>=0.30.1",
 ]
 

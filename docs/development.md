@@ -44,9 +44,15 @@ The reader lives in `backend/lakescope/delta_reader.py`. Swap `DeltaTable` for a
 
 Endpoints read from a snapshot: one version of a table that several requests share (`TableSnapshot`, or `LogSnapshot` when only the JSON log can be read). `backend/lakescope/snapshots.py` keeps them. Never change a snapshot after it is made; a `DeltaTable` changes when it is updated, so copy what an endpoint needs into the snapshot instead.
 
+The tools of the [MCP server](mcp.md) are in `backend/lakescope/mcp_server.py`. They call the same reader through the same checks as the endpoints. A new tool must not accept a path, must say in `notes` what is unknown or left out, and may return text that others wrote to the table only in a field named after it. To test the command with a real client:
+
+```bash
+uv run --no-project --with "mcp>=2.4,<3" scripts/mcp_smoke_test.py uvx --from backend/dist/lakescope-*.whl lakescope
+```
+
 ## Pull request checks
 
-GitHub runs the backend and end-to-end tests on every pull request. It also builds the package, installs it on Linux, macOS and Windows, and checks that the UI and API respond. If an end-to-end test fails, download its screenshots and traces from the `e2e-artifacts` artifact on the run's summary page.
+GitHub runs the backend and end-to-end tests on every pull request. It also builds the package, installs it on Linux, macOS and Windows, and checks that the UI and API respond and that an MCP client gets an answer from every tool. If an end-to-end test fails, download its screenshots and traces from the `e2e-artifacts` artifact on the run's summary page.
 
 Claude also reviews every push to a pull request that is not a draft, using the rules in [CLAUDE.md](../CLAUDE.md), and comments on the result. A green `review` check means that the review was posted, not that it found nothing. To change what it checks, edit `CLAUDE.md`; to change how it works, edit the [Code Review workflow](../.github/workflows/code-review.yml). Both changes take effect once they are on `main`.
 

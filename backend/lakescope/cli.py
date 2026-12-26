@@ -1,4 +1,4 @@
-"""The lakescope command: serves the UI and the API for one table from a single local process."""
+"""The lakescope command: serves the UI and the API, or an MCP server, for one table from a single local process."""
 import argparse
 import logging
 import os
@@ -8,6 +8,8 @@ import sys
 import tempfile
 import threading
 import webbrowser
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Optional
 from urllib.parse import urlencode
@@ -26,21 +28,34 @@ class UsageError(Exception):
     """The command cannot run as given. The message is shown without a traceback."""
 
 
+_TABLE_HELP = ('a folder on this computer, an s3:// path, or "demo" for sample tables '
+               "(use ./demo or ./mcp for a folder with that name)")
+_CREDENTIALS_HELP = ("AWS credentials for s3:// paths come from the usual places: "
+                     "environment variables, AWS_PROFILE, ~/.aws or SSO.")
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="lakescope",
         description="Open a Delta table in the browser.",
-        epilog="AWS credentials for s3:// paths come from the usual places: "
-               "environment variables, AWS_PROFILE, ~/.aws or SSO.",
+        epilog=f"To let an AI assistant read a table's metadata: lakescope mcp TABLE. {_CREDENTIALS_HELP}",
     )
-    parser.add_argument(
-        "table",
-        help='a folder on this computer, an s3:// path, or "demo" for sample tables '
-             "(use ./demo for a folder with that name)",
-    )
+    parser.add_argument("table", help=_TABLE_HELP)
     parser.add_argument("--port", type=int, help=f"port to use (default: {DEFAULT_PORT}, or a free one if it is taken)")
     parser.add_argument("--no-browser", action="store_true", help="only print the address")
     parser.add_argument("--version", action="version", version=f"lakescope {__version__}")
+    return parser
+
+
+def _mcp_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="lakescope mcp",
+        description="Let an AI assistant read the metadata of one Delta table. The assistant starts this command "
+                    "itself and talks to it over standard input and output (Model Context Protocol). Table names, "
+                    "columns, user names and delete conditions go to the assistant's AI provider.",
+        epilog=_CREDENTIALS_HELP,
+    )
+    parser.add_argument("table", help=_TABLE_HELP)
     return parser
 
 
@@ -100,34 +115,74 @@ def _serve(table: str, local_root: Optional[Path], port: Optional[int], open_bro
     uvicorn.Server(uvicorn.Config(server.app, log_config=None)).run(sockets=[sock])
 
 
-def _run(args: argparse.Namespace) -> None:
-    options = {"port": args.port, "open_browser": not args.no_browser}
-    if args.table == "demo":
+@contextmanager
+def _find_table(name: str) -> Iterator[tuple[str, Optional[Path]]]:
+    """The path of the table to open, and the local folder that may be read, or None for S3."""
+    if name == "demo":
         from lakescope.sample_data.tables import ORDERS_KEY, build_all
 
         with tempfile.TemporaryDirectory(prefix="lakescope-demo-", ignore_cleanup_errors=True) as folder:
             root = Path(folder).resolve()
             build_all(root)
-            _serve((root / ORDERS_KEY).as_posix(), root, **options)
-    elif args.table.startswith("s3://"):
-        _serve(validate_table_uri(args.table, None), None, **options)
-    elif "://" in args.table:
+            yield (root / ORDERS_KEY).as_posix(), root
+    elif name.startswith("s3://"):
+        yield validate_table_uri(name, None), None
+    elif "://" in name:
         raise UsageError("Only local folders and s3:// paths are supported")
     else:
-        table = _local_table(args.table)
-        _serve(table.as_posix(), table, **options)
+        table = _local_table(name)
+        yield table.as_posix(), table
+
+
+def _run(args: argparse.Namespace) -> None:
+    if args.table == "mcp":  # after an option, such as "lakescope --no-browser mcp"
+        raise UsageError('To start the MCP server, use "lakescope mcp TABLE". For a folder called mcp, use ./mcp')
+    with _find_table(args.table) as (table, local_root):
+        _serve(table, local_root, port=args.port, open_browser=not args.no_browser)
+
+
+def _run_mcp(args: argparse.Namespace) -> None:
+    found = _find_table(args.table)
+    with found as (table, local_root):
+        # Imported here for the same reason as in _serve
+        from lakescope import mcp_server
+
+        def stop(number: int, _: object) -> None:
+            """Remove the demo tables and end the process at once.
+
+            An exception would be raised inside whichever task is running, which the event loop can take for a
+            failure of that task. A normal exit would wait for the thread that reads standard input, which only
+            ends when the assistant closes it.
+            """
+            for name in _stop_signals(is_mcp=True):
+                signal.signal(name, signal.SIG_IGN)  # a second signal must not interrupt this
+            try:
+                found.__exit__(None, None, None)
+            finally:
+                os._exit(128 + number)
+
+        for name in _stop_signals(is_mcp=True):
+            signal.signal(name, stop)
+        mcp_server.serve(table, is_local=local_root is not None)
+
+
+def _stop_signals(is_mcp: bool) -> list[signal.Signals]:
+    """The signals to exit on, where the system has them. uvicorn handles SIGINT itself."""
+    names = ("SIGTERM", "SIGHUP", *(["SIGINT"] if is_mcp else []))
+    return [getattr(signal, name) for name in names if hasattr(signal, name)]
 
 
 def main() -> None:
-    args = _parser().parse_args()
-    # Before the server module sets its own, more detailed level
+    is_mcp = sys.argv[1:2] == ["mcp"]
+    args = _mcp_parser().parse_args(sys.argv[2:]) if is_mcp else _parser().parse_args()
+    # Before the server module sets its own, more detailed level. Logs go to standard error: with mcp,
+    # standard output carries the protocol
     logging.basicConfig(level=logging.WARNING, format="%(levelname)s  %(name)s  %(message)s")
     # Exit normally when stopped or when the terminal closes, so that the demo tables are removed
-    for name in ("SIGTERM", "SIGHUP"):
-        if hasattr(signal, name):
-            signal.signal(getattr(signal, name), lambda number, _: sys.exit(128 + number))
+    for name in _stop_signals(is_mcp):
+        signal.signal(name, lambda number, _: sys.exit(128 + number))
     try:
-        _run(args)
+        (_run_mcp if is_mcp else _run)(args)
     except (UsageError, InvalidPath) as e:
         sys.exit(f"lakescope: {e}")
     except KeyboardInterrupt:
