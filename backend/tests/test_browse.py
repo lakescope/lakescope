@@ -5,9 +5,9 @@ from concurrent.futures import ThreadPoolExecutor
 import pytest
 from botocore.exceptions import ClientError, ReadTimeoutError
 from conftest import BUCKET
-from lakescope.sample_data.tables import CUSTOMERS_KEY
 
 from lakescope import main
+from lakescope.sample_data.tables import CUSTOMERS_KEY
 
 LOG_FILE = f"_delta_log/{0:020d}.json"
 

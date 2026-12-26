@@ -14,11 +14,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import anyio
 import pytest
 from botocore.exceptions import ClientError, ProfileNotFound, UnauthorizedSSOTokenError
-from conftest import BROKEN_CHECKPOINT_TABLE, BUCKET, TABLE
-from deltalake import DeltaTable
+from conftest import BROKEN_CHECKPOINT_TABLE, BUCKET, TABLE, get_json, write_commits
+from deltalake import DeltaTable, write_deltalake
 from mcp import Client, StdioServerParameters
-from test_checkpoints import _write_commits
-from test_snapshots import loads  # noqa: F401 (a fixture)
 
 from lakescope import findings, logs, main, mcp_server
 from lakescope.sample_data.tables import (
@@ -32,7 +30,6 @@ from lakescope.sample_data.tables import (
     build_small_files,
     remove_commit_info,
     upload,
-    write_deltalake,
 )
 
 TOOLS = ["table_info", "table_history", "table_schema", "table_file_sizes", "table_health"]
@@ -239,12 +236,7 @@ def test_the_answers_match_the_http_api(client, local, tmp_path, path):
             break_checkpoint(tmp_path / "table")
         path = local()
 
-    def api(endpoint):
-        res = client.get(f"/api/{endpoint}", params={"path": path})
-        assert res.status_code == 200, res.text
-        return res.json()
-
-    http = api("info")
+    http = get_json(client, "info", path)
     info = _ask(path, "table_info")
     same = ["path", "version", "num_files", "total_size_bytes", "avg_file_size_bytes", "total_rows", "partition_columns"]
     assert {name: info[name] for name in same} == {name: http[name] for name in same}
@@ -252,7 +244,7 @@ def test_the_answers_match_the_http_api(client, local, tmp_path, path):
     assert info["table_properties"] == http["configuration"]
     assert info["created_time"] == mcp_server._time(http["created_time"])
 
-    http = api("history")
+    http = get_json(client, "history", path)
     history = _ask(path, "table_history")["commits"]
     assert len(history) == len(http)
     for commit, expected in zip(history, http):
@@ -263,7 +255,7 @@ def test_the_answers_match_the_http_api(client, local, tmp_path, path):
         expected["parameters"] = {name: mcp_server._short(value) for name, value in expected["parameters"].items()}
         assert commit == expected
 
-    http = api("schema")
+    http = get_json(client, "schema", path)
     schema = _ask(path, "table_schema")
     assert schema["total_columns"] == len(http)
     for column, expected in zip(schema["columns"], http, strict=True):
@@ -271,12 +263,12 @@ def test_the_answers_match_the_http_api(client, local, tmp_path, path):
             name: expected[name] for name in ("name", "type", "nullable", "generated_expression")}
         assert column["comment"] == expected["metadata"].get("comment")
 
-    http = api("files")
+    http = get_json(client, "files", path)
     sizes = _ask(path, "table_file_sizes")
     assert sizes["num_files"] == http["total"]
     assert sizes["files_by_size"] == (http["size_buckets"] or None)
 
-    http = api("health")
+    http = get_json(client, "health", path)
     health = _ask(path, "table_health")
     for name in ("last_checkpoint_version", "versions_since_checkpoint", "checkpoint_interval", "not_evaluated",
                  "commits_skipped", "commits_without_info"):
@@ -287,7 +279,7 @@ def test_the_answers_match_the_http_api(client, local, tmp_path, path):
 
 
 @pytest.mark.parametrize("path", [TABLE, BROKEN_CHECKPOINT_TABLE])
-def test_five_tools_in_a_row_load_the_table_once(loads, path):  # noqa: F811
+def test_five_tools_in_a_row_load_the_table_once(loads, path):
     _, results = _connect(mcp_server.make_server(path), *((name, {}) for name in TOOLS))
     assert not any(result.is_error for result in results)
     assert loads == [path]
@@ -476,7 +468,7 @@ def test_text_from_the_table_is_only_in_fields_named_after_it(local, tmp_path, b
 
 
 def test_a_table_with_10000_commits_gives_a_limited_answer(local, tmp_path):
-    _write_commits(tmp_path / "table", 0, 9_999)  # the timestamp of a commit is its version
+    write_commits(tmp_path / "table", 0, 9_999)  # the timestamp of a commit is its version
     path = local()
     # The newest 1,000 commits are from 9 seconds after the start of 1970
     calls = [("table_history", arguments) for arguments in (
@@ -541,7 +533,7 @@ def test_wrong_arguments_get_a_clear_message(arguments, message):
 
 
 def test_long_texts_and_many_columns_are_cut(local, tmp_path):
-    _write_commits(tmp_path / "table", 0, 1)
+    write_commits(tmp_path / "table", 0, 1)
     log = tmp_path / "table/_delta_log"
     first = log / f"{0:020d}.json"
     actions = [json.loads(line) for line in first.read_text().splitlines()]
@@ -702,7 +694,7 @@ def test_suggested_commands_are_for_review(local, tmp_path):
 
 def test_a_suggested_vacuum_keeps_its_warning(local, tmp_path):
     folder = tmp_path / "table"
-    _write_commits(folder, 0, 1)
+    write_commits(folder, 0, 1)
     (folder / f"_delta_log/{1:020d}.json").write_text(json.dumps({"commitInfo": {
         "timestamp": 1, "operation": "DELETE", "operationMetrics": {"numRemovedFiles": 3}}}))
     [finding] = _ask(local(), "table_health")["findings"]

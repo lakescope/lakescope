@@ -4,7 +4,7 @@ import time
 from dataclasses import replace
 
 import pytest
-from conftest import BROKEN_CHECKPOINT_TABLE, BUCKET, TABLE
+from conftest import BROKEN_CHECKPOINT_TABLE, BUCKET, TABLE, get_json
 from deltalake import DeltaTable
 from werkzeug.serving import WSGIRequestHandler
 
@@ -205,27 +205,21 @@ def test_warnings_come_first():
 
 # ---- API ----
 
-def _health(client, path: str) -> dict:
-    res = client.get("/api/health", params={"path": path})
-    assert res.status_code == 200, res.text
-    return res.json()
-
-
 def test_healthy_tables(client):
-    assert _ids(_health(client, TABLE)) == ([], [])
-    assert _ids(_health(client, f"s3://{BUCKET}/{CUSTOMERS_KEY}")) == ([], [])  # one small file
+    assert _ids(get_json(client, "health", TABLE)) == ([], [])
+    assert _ids(get_json(client, "health", f"s3://{BUCKET}/{CUSTOMERS_KEY}")) == ([], [])  # one small file
 
 
 def test_small_files_table(client):
     path = f"s3://{BUCKET}/{SMALL_FILES_KEY}"
-    health = _health(client, path)
+    health = get_json(client, "health", path)
     assert _ids(health) == (["small_files"], [])
     assert "12 files into about 1." in health["findings"][0]["explanation"]
     assert health["findings"][0]["command"] == f"OPTIMIZE delta.`{path}`"
 
 
 def test_fallback_lists_the_file_rules_as_not_evaluated(client):
-    assert _ids(_health(client, BROKEN_CHECKPOINT_TABLE)) == ([], FILE_RULES)
+    assert _ids(get_json(client, "health", BROKEN_CHECKPOINT_TABLE)) == ([], FILE_RULES)
 
 
 def test_unknown_file_sizes(client, monkeypatch):
@@ -233,7 +227,7 @@ def test_unknown_file_sizes(client, monkeypatch):
         raise ValueError("secret detail")
 
     monkeypatch.setattr(findings, "group_partitions", fail)
-    assert _ids(_health(client, TABLE)) == ([], FILE_RULES)
+    assert _ids(get_json(client, "health", TABLE)) == ([], FILE_RULES)
     monkeypatch.undo()
     with pytest.raises(ValueError):
         findings.group_partitions([1, None], None)
@@ -252,7 +246,7 @@ def test_vacuum_finding_with_a_backtick_in_the_path(s3, client, tmp_path):
     build_customers(tmp_path)
     _old_delete(tmp_path)
     upload(s3, tmp_path, BUCKET, "findings/a`b")
-    health = _health(client, f"s3://{BUCKET}/findings/a`b")
+    health = get_json(client, "health", f"s3://{BUCKET}/findings/a`b")
     assert _ids(health) == FOUND
     assert health["findings"][0]["command"] == f"VACUUM delta.`s3://{BUCKET}/findings/a``b`"
 
@@ -263,7 +257,7 @@ def test_history_already_cleaned_up(s3, client, tmp_path):
     for v in range(5):
         (tmp_path / "_delta_log" / f"{v:020d}.json").unlink()
     upload(s3, tmp_path, BUCKET, "findings/cleaned-up")
-    health = _health(client, f"s3://{BUCKET}/findings/cleaned-up")
+    health = get_json(client, "health", f"s3://{BUCKET}/findings/cleaned-up")
     assert _ids(health) == (["small_files"], ["no_recent_vacuum"])
 
 
@@ -271,13 +265,13 @@ def test_history_already_cleaned_up(s3, client, tmp_path):
 def test_the_rules_make_no_s3_requests(client, monkeypatch, path):
     requests = []
     monkeypatch.setattr(WSGIRequestHandler, "log_request", lambda self, *args: requests.append(self.requestline))
-    _health(client, path)
+    get_json(client, "health", path)
     with_rules = sorted(requests)
     requests.clear()
     main.SNAPSHOTS.clear()
     monkeypatch.setattr(DeltaReader, "_partitions", lambda *args: None)
     monkeypatch.setattr(DeltaReader, "_findings", lambda *args: {})
-    _health(client, path)
+    get_json(client, "health", path)
     assert with_rules == sorted(requests) != []
 
 

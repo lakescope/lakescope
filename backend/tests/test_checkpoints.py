@@ -1,42 +1,14 @@
 """The last checkpoint reported by the health API."""
-import json
-
 import pytest
 from botocore.exceptions import ClientError
-from conftest import BROKEN_CHECKPOINT_TABLE, BUCKET, TABLE
+from conftest import BROKEN_CHECKPOINT_TABLE, BUCKET, TABLE, TABLE_ENDPOINTS, get_json, write_commits
 from deltalake import DeltaTable
-from lakescope.sample_data.tables import break_checkpoint, build_orders, upload
 
 from lakescope import delta_reader
 from lakescope.delta_reader import DeltaReader
+from lakescope.sample_data.tables import break_checkpoint, build_orders, upload
 
 UUID = "3a0d65cd-4056-49b8-937b-95f9e3ee90e5"
-
-
-def _write_commits(table, first: int, last: int, configuration: dict | None = None) -> None:
-    """Write commits by hand: much faster than real writes, and no writer adds its own checkpoints."""
-    log = table / "_delta_log"
-    log.mkdir(parents=True, exist_ok=True)
-    for v in range(first, last + 1):
-        actions = [{"commitInfo": {"timestamp": v, "operation": "WRITE", "operationParameters": {}}}]
-        if v == 0:
-            actions += [
-                {"protocol": {"minReaderVersion": 1, "minWriterVersion": 2}},
-                {"metaData": {
-                    "id": "t", "format": {"provider": "parquet", "options": {}},
-                    "schemaString": json.dumps({"type": "struct", "fields": [
-                        {"name": "id", "type": "long", "nullable": True, "metadata": {}},
-                    ]}),
-                    "partitionColumns": [], "configuration": configuration or {}, "createdTime": 0,
-                }},
-            ]
-        (log / f"{v:020d}.json").write_text("\n".join(json.dumps(a) for a in actions))
-
-
-def _health(client, path: str) -> dict:
-    res = client.get("/api/health", params={"path": path})
-    assert res.status_code == 200, res.text
-    return res.json()
 
 
 def _checkpoint(health: dict) -> tuple:
@@ -46,28 +18,28 @@ def _checkpoint(health: dict) -> tuple:
 
 @pytest.mark.parametrize("path", [TABLE, BROKEN_CHECKPOINT_TABLE])
 def test_sample_tables(client, path):
-    assert _checkpoint(_health(client, path)) == (12, 1, 100, True)
+    assert _checkpoint(get_json(client, "health", path)) == (12, 1, 100, True)
 
 
 @pytest.mark.parametrize("commits", [57, 100, 101])
 def test_table_without_a_checkpoint(s3, client, tmp_path, commits):
-    _write_commits(tmp_path, 0, commits - 1)
+    write_commits(tmp_path, 0, commits - 1)
     upload(s3, tmp_path, BUCKET, f"checkpoints/none-{commits}")
-    health = _health(client, f"s3://{BUCKET}/checkpoints/none-{commits}")
+    health = get_json(client, "health", f"s3://{BUCKET}/checkpoints/none-{commits}")
     assert _checkpoint(health) == (None, commits, 100, True)
 
 
 @pytest.mark.parametrize("broken", [False, True])
 @pytest.mark.parametrize("since", [5, 6])
 def test_interval_of_the_table(s3, client, tmp_path, since, broken):
-    _write_commits(tmp_path, 0, 3, {"delta.checkpointInterval": "5"})
+    write_commits(tmp_path, 0, 3, {"delta.checkpointInterval": "5"})
     DeltaTable(str(tmp_path)).create_checkpoint()
-    _write_commits(tmp_path, 4, 3 + since)
+    write_commits(tmp_path, 4, 3 + since)
     if broken:
         break_checkpoint(tmp_path)
     key = f"checkpoints/interval-{since}-{broken}"
     upload(s3, tmp_path, BUCKET, key)
-    assert _checkpoint(_health(client, f"s3://{BUCKET}/{key}")) == (3, since, 5, True)
+    assert _checkpoint(get_json(client, "health", f"s3://{BUCKET}/{key}")) == (3, since, 5, True)
 
 
 @pytest.mark.parametrize("value, interval", [
@@ -80,11 +52,11 @@ def test_invalid_intervals_are_ignored(value, interval):
 
 def test_table_at_the_bucket_root(s3, client, tmp_path):
     s3.create_bucket(Bucket="root-table")
-    _write_commits(tmp_path, 0, 2)
+    write_commits(tmp_path, 0, 2)
     DeltaTable(str(tmp_path)).create_checkpoint()
     for f in (tmp_path / "_delta_log").iterdir():
         s3.upload_file(str(f), "root-table", f"_delta_log/{f.name}")
-    assert _checkpoint(_health(client, "s3://root-table")) == (2, 0, 100, True)
+    assert _checkpoint(get_json(client, "health", "s3://root-table")) == (2, 0, 100, True)
 
 
 def _part(version: int, part: int, parts: int) -> str:
@@ -156,7 +128,7 @@ def test_refused_listing_is_not_reported_as_no_checkpoint(client, monkeypatch):
         raise ClientError({"Error": {"Code": "AccessDenied", "Message": "secret detail"}}, "ListObjectsV2")
 
     monkeypatch.setattr(DeltaReader, "_list_checkpoints", refuse)
-    health = _health(client, TABLE)
+    health = get_json(client, "health", TABLE)
     assert _checkpoint(health) == (None, None, 100, False)
     assert health["last_optimize"]["version"] == 10
 
@@ -179,12 +151,8 @@ def test_an_empty_or_cut_off_checkpoint_falls_back_to_the_log(s3, client, tmp_pa
     checkpoint.write_bytes(checkpoint.read_bytes()[:size])
     upload(s3, tmp_path, BUCKET, f"checkpoints/cut-{size}")
     path = f"s3://{BUCKET}/checkpoints/cut-{size}"
-    answers = {}
-    for endpoint in ("info", "history", "schema", "files", "health"):
-        res = client.get(f"/api/{endpoint}", params={"path": path})
-        assert res.status_code == 200, res.text
-        answers[endpoint] = res.json()
-    assert answers["schema"] == client.get("/api/schema", params={"path": BROKEN_CHECKPOINT_TABLE}).json()
+    answers = {endpoint: get_json(client, endpoint, path) for endpoint in TABLE_ENDPOINTS}
+    assert answers["schema"] == get_json(client, "schema", BROKEN_CHECKPOINT_TABLE)
     assert len(answers["history"]) == 14
     assert answers["files"]["error"].startswith("The checkpoint is empty or damaged")
     info = answers["info"]

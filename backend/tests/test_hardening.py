@@ -1,11 +1,9 @@
 """Request validation, error responses and work limits."""
 import pytest
-from conftest import BROKEN_CHECKPOINT_TABLE, BUCKET, TABLE
+from conftest import BROKEN_CHECKPOINT_TABLE, BUCKET, TABLE, TABLE_ENDPOINTS
 
 from lakescope import delta_reader, main
 from lakescope.delta_reader import CommitTooLarge, DeltaReader, LogSnapshot
-
-TABLE_ENDPOINTS = ["info", "history", "schema", "files", "health"]
 
 
 @pytest.mark.parametrize("host, status", [
