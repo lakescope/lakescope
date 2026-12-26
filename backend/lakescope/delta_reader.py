@@ -9,7 +9,7 @@ from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from functools import cached_property
-from itertools import chain
+from itertools import chain, islice
 from typing import Any, Optional
 
 import boto3
@@ -19,6 +19,7 @@ from botocore.exceptions import ConnectionError as BotoConnectionError
 from deltalake import DeltaTable
 
 from lakescope import findings, logs
+from lakescope.findings import MB
 from lakescope.local_paths import LocalLogClient, file_tag, is_local
 from lakescope.snapshots import Once, SharedList, SnapshotStore
 
@@ -33,10 +34,20 @@ MAX_POINTER_BYTES = 1024 * 1024         # size of _last_checkpoint, normally wel
 
 HISTORY_READS = 32                      # commits read at the same time
 LOG_CHUNK_BYTES = 1024 * 1024           # how much of a commit file to read at once when looking for commitInfo
+MAX_LISTED_FILES = 500                  # data files that the files API describes one by one
 
 # Commits between checkpoints when a table does not set delta.checkpointInterval. Writers differ:
 # delta-rs uses 100 and Spark 10, so the higher value avoids false warnings.
 DEFAULT_CHECKPOINT_INTERVAL = 100
+
+# The columns of the live files that the endpoints use, next to the partition values. The others, such as the
+# smallest and largest value of every column, would take most of the memory.
+FILE_COLUMNS = {"path", "size_bytes", "modification_time", "num_records", "deletion_vector.cardinality"}
+
+# The size ranges of the files API: each name, and the size in bytes that its files stay below
+SIZE_BUCKETS = [
+    ("<1MB", 1 * MB), ("1-10MB", 10 * MB), ("10-64MB", 64 * MB), ("64-128MB", 128 * MB), (">128MB", float("inf")),
+]
 
 DECIMAL_TYPE = re.compile(r"decimal\(\s*\d+\s*,\s*-?\d+\s*\)")
 
@@ -97,7 +108,7 @@ def _profile_credentials(profile: Optional[str]):
     with _sessions_lock:
         kept_state, session = _sessions.get(profile, (None, None))
         if session is None or kept_state != state:
-            session = boto3.Session(profile_name=profile) if profile else boto3.Session()
+            session = boto3.Session(profile_name=profile)
         creds = session.get_credentials()
         if creds is None:
             _sessions.pop(profile, None)  # look again next time
@@ -106,21 +117,24 @@ def _profile_credentials(profile: Optional[str]):
         return creds.get_frozen_credentials()
 
 
+def _storage_options(access_key: str, secret_key: str, token: Optional[str], region: str) -> dict:
+    options = {
+        "AWS_ACCESS_KEY_ID": access_key,
+        "AWS_SECRET_ACCESS_KEY": secret_key,
+        "AWS_REGION": region,
+    }
+    if token:
+        options["AWS_SESSION_TOKEN"] = token
+    return options
+
+
 def _resolve_storage_options(profile: Optional[str], region: str) -> dict:
+    """The credentials and region under the names that delta-rs expects. Raises NoCredentials if there are none."""
     access_key = os.getenv("AWS_ACCESS_KEY_ID")
     secret_key = os.getenv("AWS_SECRET_ACCESS_KEY")
-
     if access_key and secret_key:
         log.info("Using credentials from environment variables")
-        opts = {
-            "AWS_ACCESS_KEY_ID": access_key,
-            "AWS_SECRET_ACCESS_KEY": secret_key,
-            "AWS_REGION": region,
-        }
-        token = os.getenv("AWS_SESSION_TOKEN")
-        if token:
-            opts["AWS_SESSION_TOKEN"] = token
-        return opts
+        return _storage_options(access_key, secret_key, os.getenv("AWS_SESSION_TOKEN"), region)
 
     log.info("Resolving credentials via boto3 profile: %s", profile)
     frozen = _profile_credentials(profile)
@@ -130,24 +144,15 @@ def _resolve_storage_options(profile: Optional[str], region: str) -> dict:
             "and start LakeScope again"
         )
     logs.hide(frozen.access_key, frozen.secret_key, frozen.token)
-    opts = {
-        "AWS_ACCESS_KEY_ID": frozen.access_key,
-        "AWS_SECRET_ACCESS_KEY": frozen.secret_key,
-        "AWS_REGION": region,
-    }
-    if frozen.token:
-        opts["AWS_SESSION_TOKEN"] = frozen.token
-    return opts
+    return _storage_options(frozen.access_key, frozen.secret_key, frozen.token, region)
 
 
 def _auto_region(bucket: str, profile: Optional[str]) -> str:
+    """The region of the bucket, or us-east-1 if S3 does not tell."""
     try:
-        kwargs = {}
-        if profile:
-            kwargs["profile_name"] = profile
-        s3 = boto3.Session(**kwargs).client("s3", region_name="us-east-1", config=S3_CLIENT_CONFIG)
-        loc = s3.get_bucket_location(Bucket=bucket)["LocationConstraint"]
-        return loc or "us-east-1"
+        s3 = boto3.Session(profile_name=profile).client("s3", region_name="us-east-1", config=S3_CLIENT_CONFIG)
+        # S3 names no location for buckets in us-east-1
+        return s3.get_bucket_location(Bucket=bucket)["LocationConstraint"] or "us-east-1"
     except (ConnectTimeoutError, ReadTimeoutError):
         raise  # the requests that follow would only wait again
     except Exception as e:
@@ -268,6 +273,10 @@ def _checkpoint_interval(configuration: Optional[dict]) -> int:
     return interval if interval is not None and interval > 0 else DEFAULT_CHECKPOINT_INTERVAL
 
 
+def _size_bucket(size_bytes: int) -> str:
+    return next(name for name, limit in SIZE_BUCKETS if size_bytes < limit)
+
+
 def _iso_utc(epoch_ms: Optional[int]) -> Optional[str]:
     """delta-rs reports modification times as epoch milliseconds; the API returns ISO 8601 (UTC)."""
     if epoch_ms is None:
@@ -293,11 +302,6 @@ def _total_rows(actions: dict) -> Optional[int]:
     return sum(live)
 
 
-# The columns of the live files that the endpoints use, next to the partition values. The others, such as the
-# smallest and largest value of every column, would take most of the memory.
-FILE_COLUMNS = {"path", "size_bytes", "modification_time", "num_records", "deletion_vector.cardinality"}
-
-
 # Marks a history entry of a commit that is too large to read. Not text, so no commitInfo can contain it
 _TOO_LARGE = object()
 
@@ -317,9 +321,12 @@ def _lines(body: Any, limit: int) -> Iterator[bytes]:
         yield b"".join(line)
 
 
-def _is_panic(e: BaseException) -> bool:
-    """Whether e is a panic in delta-rs. Those derive from BaseException and have no importable class."""
-    return type(e).__name__ == "PanicException"
+def is_failure(e: BaseException) -> bool:
+    """Whether e is an error to handle, unlike a request to stop, such as KeyboardInterrupt.
+
+    Panics in delta-rs are failures too, but they derive from BaseException and have no importable class.
+    """
+    return isinstance(e, Exception) or type(e).__name__ == "PanicException"
 
 
 def _read_files(table: DeltaTable) -> Any:
@@ -328,7 +335,7 @@ def _read_files(table: DeltaTable) -> Any:
         files = table.get_add_actions(flatten=True)
         return files.select([c for c in files.column_names if c in FILE_COLUMNS or c.startswith("partition.")])
     except BaseException as e:
-        if not isinstance(e, Exception) and not _is_panic(e):
+        if not is_failure(e):
             raise
         return e  # the version, schema and history can still be shown
 
@@ -351,6 +358,12 @@ class TableSnapshot:
     table: DeltaTable
     commit_tag: Optional[str]   # identifies the commit file of this version, None if unknown
     credentials: Optional[dict] = field(repr=False)  # never in a log message
+
+    def live_files(self) -> Any:
+        """The Arrow table in files. Raises the error if the files could not be read."""
+        if isinstance(self.files, BaseException):
+            raise self.files
+        return self.files
 
 
 class LogSnapshot:
@@ -403,9 +416,50 @@ class LogSnapshot:
 
 @dataclass(frozen=True)
 class LogCommit:
+    """What LakeScope uses of one commit in the JSON log. Without commitInfo or metaData, those are None."""
+
     info: Optional[dict] = None
     metadata: Optional[dict] = None
     too_large: bool = False
+
+
+@dataclass
+class HealthSearch:
+    """What the health check finds in the commits, which are added newest first."""
+
+    last_vacuum: Optional[dict] = None
+    last_optimize: Optional[dict] = None
+    last_schema_change: Optional[dict] = None
+    commits_skipped: int = 0        # too large to read
+    commits_without_info: int = 0   # do not say what they did
+
+    def add(self, commit: dict) -> None:
+        """Look at a commit, given as its commitInfo and version."""
+        operation = commit.get("operation") or ""
+        if not operation:
+            self.commits_without_info += 1
+        if self.last_vacuum is None and "VACUUM" in operation:
+            self.last_vacuum = commit
+        if self.last_optimize is None and operation in ("OPTIMIZE", "REORG"):
+            self.last_optimize = commit
+        if self.last_schema_change is None and operation in ("ADD COLUMNS", "REPLACE COLUMNS", "CHANGE COLUMN"):
+            self.last_schema_change = commit
+
+    @property
+    def is_complete(self) -> bool:
+        """Whether older commits cannot add anything."""
+        return None not in (self.last_vacuum, self.last_optimize, self.last_schema_change)
+
+    def fields(self) -> dict:
+        """The fields of the health API about the commits."""
+        return {
+            "commits_searched": MAX_HEALTH_COMMITS,
+            "commits_skipped": self.commits_skipped,
+            "commits_without_info": self.commits_without_info,
+            "last_vacuum": _health_commit(self.last_vacuum),
+            "last_optimize": _health_commit(self.last_optimize),
+            "last_schema_change": _health_commit(self.last_schema_change),
+        }
 
 
 class DeltaReader:
@@ -427,12 +481,13 @@ class DeltaReader:
             self.bucket = ""
             self._log_prefix = f"{self.path}/_delta_log/"
             return
-        self.bucket = path.replace("s3://", "").split("/")[0]
+        self.bucket, _, key = self.path.removeprefix("s3://").partition("/")
+        self._log_prefix = f"{key}/_delta_log/".lstrip("/")  # a table can be at the bucket root
 
-        # Derive S3 prefixes
-        without_scheme = self.path.replace("s3://", "")
-        key_part = without_scheme.split("/", 1)[1] if "/" in without_scheme else ""
-        self._log_prefix = f"{key_part}/_delta_log/".lstrip("/")  # a table can be at the bucket root
+    @property
+    def _folder_name(self) -> str:
+        """The name to show for a table that has none in its metadata."""
+        return self.path.split("/")[-1]
 
     @cached_property
     def region(self) -> str:
@@ -455,7 +510,7 @@ class DeltaReader:
         if self._pinned is not None:
             snapshot = self._pinned
         else:
-            snapshot = self._take() if self._store is None else self._store.get(self.path, self._refresh)
+            snapshot = self._load_snapshot() if self._store is None else self._store.get(self.path, self._refresh)
         try:
             yield snapshot
         except CommitTooLarge:
@@ -485,14 +540,15 @@ class DeltaReader:
             self._store.discard(self.path, snapshot)
 
     def _refresh(self, previous: TableSnapshot | LogSnapshot | None) -> TableSnapshot | LogSnapshot:
+        """A snapshot of the table as it is now, made from the previous one if possible."""
         if isinstance(previous, TableSnapshot):
             updated = self._update(previous)
             if updated is not None:
                 return updated
-        return self._take()
+        return self._load_snapshot()
 
-    def _take(self) -> TableSnapshot | LogSnapshot:
-        """Load the whole table."""
+    def _load_snapshot(self) -> TableSnapshot | LogSnapshot:
+        """Load the whole table, from its JSON log if delta-rs cannot read it."""
         log.info("Loading table")
         try:
             tags, table = self._load()
@@ -528,7 +584,7 @@ class DeltaReader:
                 return None
             return self._snapshot(table, tags.get(table.version()), previous)
         except BaseException as e:
-            if not isinstance(e, Exception) and not _is_panic(e):
+            if not is_failure(e):
                 raise
             log.warning("Could not read the new commits, loading the table again: %s", e)
             return None
@@ -536,6 +592,7 @@ class DeltaReader:
     def _snapshot(
         self, table: DeltaTable, commit_tag: Optional[str], previous: Optional[TableSnapshot] = None,
     ) -> TableSnapshot:
+        """Take what the endpoints need out of a table. The history that previous has read is used again."""
         version = table.version()
         files = _read_files(table)
         known = previous.commits.all_if_read() if previous is not None else None
@@ -556,8 +613,8 @@ class DeltaReader:
         """The commitInfo and version of the newest commits up to version, newest first.
 
         A commit that has no commitInfo is returned with only its version, and one that is too large to read
-        with _TOO_LARGE. DeltaTable.history() is not used,
-        because it leaves such a commit out and then gives every older commit a wrong version.
+        with _TOO_LARGE. DeltaTable.history() is not used, because it leaves out a commit without commitInfo and
+        then gives every older commit a wrong version.
         """
         s3 = self._s3(connections=HISTORY_READS)
         first = max(0, version - limit + 1)
@@ -584,7 +641,7 @@ class DeltaReader:
 
         Reads only as far as needed. Raises CommitTooLarge if commitInfo is not in the first MAX_LOG_FILE_BYTES.
         """
-        key = f"{self._log_prefix}{version:020d}.json"
+        key = self._commit_key(version)
         try:
             obj = s3.get_object(Bucket=self.bucket, Key=key)
         except ClientError as e:
@@ -605,16 +662,16 @@ class DeltaReader:
     def _load(self) -> tuple[dict[int, Optional[str]], DeltaTable]:
         """The tags of the newest commits, if they will be needed, and the table."""
         if self.is_local:
-            return self._tags(), DeltaTable(self.path)
+            return self._commit_tags(), DeltaTable(self.path)
         try:
             DeltaTable.is_deltatable(self.path, storage_options=self._credentials | DELTA_PROBE_OPTIONS)
         except Exception as e:
             if is_s3_unreachable(e):
                 raise
             # Anything else is reported by the actual read below
-        return self._tags(), DeltaTable(self.path, storage_options=self._credentials | DELTA_READ_OPTIONS)
+        return self._commit_tags(), DeltaTable(self.path, storage_options=self._credentials | DELTA_READ_OPTIONS)
 
-    def _tags(self) -> dict[int, Optional[str]]:
+    def _commit_tags(self) -> dict[int, Optional[str]]:
         """The tags of the commits since the last checkpoint.
 
         Read before the table, so that a table replaced while it loads is noticed the next time.
@@ -630,46 +687,48 @@ class DeltaReader:
             log.warning("Could not list the commits: %s", e)
             return {}
 
-    def _add_actions(self, snapshot: TableSnapshot) -> dict:
-        if isinstance(snapshot.files, BaseException):
-            raise snapshot.files
-        return {name: snapshot.files.column(name).to_pylist() for name in snapshot.files.column_names}
+    def _add_actions(self, snapshot: TableSnapshot) -> dict[str, list]:
+        """The live files as one list per column. Raises an error if they could not be read."""
+        files = snapshot.live_files()
+        return {name: files.column(name).to_pylist() for name in files.column_names}
 
     def _partitions(self, snapshot: TableSnapshot) -> Optional[list[findings.Partition]]:
         """The live files per partition, or None if they cannot be read. Makes no S3 requests."""
         try:
-            files = snapshot.files
-            if isinstance(files, BaseException):
-                raise files
+            files = snapshot.live_files()
             columns = [files.column(f"partition.{name}").to_pylist() for name in snapshot.metadata.partition_columns]
             sizes = files.column("size_bytes").to_pylist()
             return findings.group_partitions(sizes, zip(*columns, strict=True) if columns else None)
         except BaseException as e:
-            if not isinstance(e, Exception) and not _is_panic(e):
+            if not is_failure(e):
                 raise
             log.warning("Could not read the files for the health rules: %s", e)
             return None
 
     # -------------------------------------------------------------------------
-    # S3/boto3 fallback helpers (used when checkpoint parquet is unreadable)
+    # The _delta_log/ folder, read with boto3, or from disk for a local table
     # -------------------------------------------------------------------------
 
     def _s3(self, connections: int = 10):
+        """An S3 client, or for a local table an object that answers the same calls from disk."""
         if self.is_local:
             return LocalLogClient()
-        opts = self._credentials
+        credentials = self._credentials
         return boto3.client(
             "s3",
             region_name=self.region,
             config=S3_CLIENT_CONFIG.merge(BotoConfig(max_pool_connections=connections)),
-            aws_access_key_id=opts.get("AWS_ACCESS_KEY_ID"),
-            aws_secret_access_key=opts.get("AWS_SECRET_ACCESS_KEY"),
-            aws_session_token=opts.get("AWS_SESSION_TOKEN"),
+            aws_access_key_id=credentials.get("AWS_ACCESS_KEY_ID"),
+            aws_secret_access_key=credentials.get("AWS_SECRET_ACCESS_KEY"),
+            aws_session_token=credentials.get("AWS_SESSION_TOKEN"),
         )
+
+    def _commit_key(self, version: int) -> str:
+        return f"{self._log_prefix}{version:020d}.json"
 
     def _read_log_json(self, s3, version: int) -> list[dict]:
         """Return a commit's actions. Raises CommitTooLarge so callers never mistake it for an empty commit."""
-        key = f"{self._log_prefix}{version:020d}.json"
+        key = self._commit_key(version)
         try:
             obj = s3.get_object(Bucket=self.bucket, Key=key)
             if obj["ContentLength"] > MAX_LOG_FILE_BYTES:
@@ -785,7 +844,7 @@ class DeltaReader:
             configuration=configuration,
             partition_columns=partition_columns,
             partitions=partitions,
-            commits=[_finding_commit(entry) for entry in history],
+            commits=[_finding_commit(commit) for commit in history],
             versions_since_checkpoint=checkpoint["versions_since_checkpoint"],
             checkpoint_interval=checkpoint["checkpoint_interval"],
             has_checkpoint=checkpoint["last_checkpoint_version"] is not None,
@@ -801,33 +860,31 @@ class DeltaReader:
         # StartAfter is exclusive. Without the .json suffix this sorts before from_version's own file
         start_after = f"{self._log_prefix}{from_version:020d}"
         commits: dict[int, Optional[str]] = {}
-        pag = s3.get_paginator("list_objects_v2")
-        for page in pag.paginate(
+        for page in s3.get_paginator("list_objects_v2").paginate(
             Bucket=self.bucket,
             Prefix=self._log_prefix,
             StartAfter=start_after,
             PaginationConfig={"MaxItems": MAX_LOG_OBJECTS},
         ):
             for obj in page.get("Contents", []):
-                fname = obj["Key"].split("/")[-1]
-                # Only match exactly 20-digit version .json files
-                if len(fname) == 25 and fname.endswith(".json") and fname[:20].isdigit():
-                    v = int(fname[:20])
-                    if v >= from_version:
-                        commits[v] = obj.get("ETag")
-                        if len(commits) >= max_results:
-                            return commits
+                name, _, extension = obj["Key"].split("/")[-1].partition(".")
+                if extension != "json" or len(name) != 20 or not name.isdigit():
+                    continue  # not a commit
+                version = int(name)
+                if version >= from_version:
+                    commits[version] = obj.get("ETag")
+                    if len(commits) >= max_results:
+                        return commits
         return commits
 
     def _current_version_from_s3(self, s3) -> int:
-        cp = self._get_checkpoint_version(s3)
-        # List log files from near the checkpoint to find the latest commit
-        start = max(0, (cp or 0))
-        versions = self._list_log_versions(s3, from_version=start, max_results=MAX_LOG_OBJECTS)
+        """The newest version in the log. Starts at the last checkpoint, to list fewer files."""
+        checkpoint = self._get_checkpoint_version(s3)
+        versions = self._list_log_versions(s3, from_version=checkpoint or 0, max_results=MAX_LOG_OBJECTS)
         if versions:
             return versions[-1]
-        if cp is not None:
-            return cp
+        if checkpoint is not None:
+            return checkpoint
         raise RuntimeError("Cannot determine table version: no .json files in _delta_log/")
 
     def _find_metadata(self, snapshot: LogSnapshot) -> dict:
@@ -835,15 +892,13 @@ class DeltaReader:
 
         Raises CommitTooLarge rather than skip a commit that may hold newer metadata.
         """
-        cp = self._get_checkpoint_version(snapshot.s3)
-        # Check recent files first (may contain schema change), then version 0 as fallback
-        recent = snapshot.versions(from_version=max(0, (cp or 0)), max_results=100)
-        check_versions = list(reversed(recent))
-        if 0 not in recent:
-            check_versions.append(0)
-
-        for v in check_versions:
-            metadata = snapshot.commit(v).metadata
+        checkpoint = self._get_checkpoint_version(snapshot.s3)
+        # Commits from the checkpoint on may hold a schema change. Commit 0 has the metadata of a new table
+        versions = snapshot.versions(from_version=checkpoint or 0, max_results=100)
+        if 0 not in versions:
+            versions = [0, *versions]
+        for version in reversed(versions):
+            metadata = snapshot.commit(version).metadata
             if metadata is not None:
                 return metadata
         return {}
@@ -875,7 +930,7 @@ class DeltaReader:
         return {
             "path": self.path,
             "version": snapshot.version,
-            "name": meta.name or self.path.rstrip("/").split("/")[-1],
+            "name": meta.name or self._folder_name,
             "description": meta.description,
             "partition_columns": meta.partition_columns,
             "num_files": snapshot.num_files,
@@ -888,26 +943,19 @@ class DeltaReader:
 
     def _info_from_log(self, snapshot: LogSnapshot) -> dict:
         """The fields that the metadata in the JSON log gives (no parquet involved)."""
-        current_version = snapshot.version
-        meta = snapshot.metadata
-
-        partition_columns = meta.get("partitionColumns", [])
-        table_name = meta.get("name") or self.path.rstrip("/").split("/")[-1]
-        configuration = meta.get("configuration") or {}
-        created_time = meta.get("createdTime")
-
+        metadata = snapshot.metadata
         return {
             "path": self.path,
-            "version": current_version,
-            "name": table_name,
+            "version": snapshot.version,
+            "name": metadata.get("name") or self._folder_name,
             "description": None,
-            "partition_columns": partition_columns,
+            "partition_columns": metadata.get("partitionColumns", []),
             "num_files": None,       # not derivable without checkpoint parquet
             "total_size_bytes": None,
             "avg_file_size_bytes": None,
             "total_rows": None,
-            "created_time": created_time,
-            "configuration": configuration,
+            "created_time": metadata.get("createdTime"),
+            "configuration": metadata.get("configuration") or {},
         }
 
     def get_history(self, limit: int = 100) -> list[dict]:
@@ -921,19 +969,15 @@ class DeltaReader:
 
     def _history_from_log(self, snapshot: LogSnapshot, limit: int) -> list[dict]:
         """Read commit history from individual .json log files."""
-        current_version = snapshot.version
-        start_from = max(0, current_version - limit)
-        versions = snapshot.versions(from_version=start_from, max_results=limit + 50)
-        recent_versions = sorted(versions)[-limit:]
-
+        versions = snapshot.versions(from_version=max(0, snapshot.version - limit), max_results=limit + 50)
         result = []
-        for v in reversed(recent_versions):
+        for version in reversed(versions[-limit:]):
             try:
-                ci = snapshot.commit(v).info
+                info = snapshot.commit(version).info or {}
             except CommitTooLarge:
-                result.append(_unread_commit(v))
-                continue
-            result.append(_history_entry({**(ci or {}), "version": v}))
+                result.append(_unread_commit(version))
+            else:
+                result.append(_history_entry({**info, "version": version}))
         log.info("get_history: S3 fallback returned %d commits", len(result))
         return result
 
@@ -969,41 +1013,26 @@ class DeltaReader:
     def _files(self, snapshot: TableSnapshot) -> dict:
         try:
             actions = self._add_actions(snapshot)
-        except Exception as e:
+        except Exception:
             log.exception("get_files: add actions failed")
             return {"files": [], "total": 0, "size_buckets": {},
                     "error": "Could not read file stats. See the backend log for details."}
 
         paths = actions.get("path", [])
-        sizes = actions.get("size_bytes", [])
-        mod_times = actions.get("modification_time", [])
-        num_records = actions.get("num_records", [None] * len(paths))
+        sizes = actions.get("size_bytes") or [0] * len(paths)
+        modification_times = actions.get("modification_time") or [None] * len(paths)
+        num_records = actions.get("num_records") or [None] * len(paths)
 
-        buckets = {"<1MB": 0, "1-10MB": 0, "10-64MB": 0, "64-128MB": 0, ">128MB": 0}
-        files_sample = []
-        for i, path in enumerate(paths):
-            sz = sizes[i] if i < len(sizes) else 0
-            mb = (sz or 0) / 1_048_576
-            if mb < 1:
-                buckets["<1MB"] += 1
-            elif mb < 10:
-                buckets["1-10MB"] += 1
-            elif mb < 64:
-                buckets["10-64MB"] += 1
-            elif mb < 128:
-                buckets["64-128MB"] += 1
-            else:
-                buckets[">128MB"] += 1
-            if i < 500:
-                files_sample.append({
-                    "path": path,
-                    "size_bytes": sz,
-                    "modification_time": _iso_utc(mod_times[i]) if i < len(mod_times) else None,
-                    "num_records": num_records[i] if num_records and i < len(num_records) else None,
-                })
-
-        log.info("get_files: %d total files, returning %d sample", len(paths), len(files_sample))
-        return {"files": files_sample, "total": len(paths), "size_buckets": buckets}
+        buckets = {name: 0 for name, _ in SIZE_BUCKETS}
+        for size in sizes:
+            buckets[_size_bucket(size or 0)] += 1
+        listed = [
+            {"path": path, "size_bytes": size, "modification_time": _iso_utc(modified), "num_records": records}
+            for path, size, modified, records in islice(
+                zip(paths, sizes, modification_times, num_records, strict=True), MAX_LISTED_FILES)
+        ]
+        log.info("get_files: %d total files, returning %d sample", len(paths), len(listed))
+        return {"files": listed, "total": len(paths), "size_buckets": buckets}
 
     def get_health(self, quote_table: bool = True) -> dict:
         """With quote_table=False, explanations leave out column names and partition values."""
@@ -1015,25 +1044,13 @@ class DeltaReader:
     def _health(self, snapshot: TableSnapshot, history: list[dict], quote_table: bool) -> dict:
         version = snapshot.version
         metadata = snapshot.metadata
-        last_vacuum = None
-        last_optimize = None
-        last_schema_change = None
-        commits_without_info = 0
-        commits_skipped = 0
+        search = HealthSearch()
         for entry in history:
             if _TOO_LARGE in entry:
-                commits_skipped += 1
+                search.commits_skipped += 1
                 continue
-            op = entry.get("operation") or ""
-            if not op:
-                commits_without_info += 1
-            if last_vacuum is None and "VACUUM" in op:
-                last_vacuum = entry
-            if last_optimize is None and op in ("OPTIMIZE", "REORG"):
-                last_optimize = entry
-            if last_schema_change is None and op in ("ADD COLUMNS", "REPLACE COLUMNS", "CHANGE COLUMN"):
-                last_schema_change = entry
-            if last_vacuum and last_optimize and last_schema_change:
+            search.add(entry)
+            if search.is_complete:
                 break
 
         configuration = metadata.configuration or {}
@@ -1043,58 +1060,30 @@ class DeltaReader:
             **checkpoint,
             **self._findings(version, checkpoint, configuration, metadata.partition_columns,
                              self._partitions(snapshot), [e for e in history if _TOO_LARGE not in e], quote_table),
-            "commits_searched": MAX_HEALTH_COMMITS,
-            "commits_skipped": commits_skipped,
-            "commits_without_info": commits_without_info,
-            "last_vacuum": _fmt_health_entry(last_vacuum),
-            "last_optimize": _fmt_health_entry(last_optimize),
-            "last_schema_change": _fmt_health_entry(last_schema_change),
+            **search.fields(),
         }
 
     def _health_from_log(self, snapshot: LogSnapshot, quote_table: bool) -> dict:
-        s3 = snapshot.s3
-        current_version = snapshot.version
-
+        version = snapshot.version
         # Search only the newest commits; each one costs an S3 request
         versions = snapshot.versions(
-            from_version=max(0, current_version - MAX_HEALTH_COMMITS + 1),
-            max_results=MAX_HEALTH_COMMITS,
+            from_version=max(0, version - MAX_HEALTH_COMMITS + 1), max_results=MAX_HEALTH_COMMITS,
         )
-        last_vacuum = None
-        last_optimize = None
-        last_schema_change = None
+        search = HealthSearch()
         metadata = None
-        commits_skipped = 0
-        commits_without_info = 0
         history = []
-
         for v in reversed(versions):
             try:
                 commit = snapshot.commit(v)
             except CommitTooLarge:
-                commits_skipped += 1
+                search.commits_skipped += 1
                 continue
             if metadata is None:
                 metadata = commit.metadata
-            ci = commit.info or {}
-            op = ci.get("operation") or ""
-            if not op:
-                commits_without_info += 1
-            entry = {
-                "version": v,
-                "timestamp": ci.get("timestamp"),
-                "operation": op,
-                "operationMetrics": ci.get("operationMetrics") or {},
-                "operationParameters": ci.get("operationParameters") or {},
-            }
+            entry = {**(commit.info or {}), "version": v}
             history.append(entry)
-            if last_vacuum is None and "VACUUM" in op:
-                last_vacuum = entry
-            if last_optimize is None and op in ("OPTIMIZE", "REORG"):
-                last_optimize = entry
-            if last_schema_change is None and op in ("ADD COLUMNS", "REPLACE COLUMNS", "CHANGE COLUMN"):
-                last_schema_change = entry
-            if last_vacuum and last_optimize and last_schema_change:
+            search.add(entry)
+            if search.is_complete:
                 break
 
         if metadata is None and 0 not in versions:
@@ -1105,18 +1094,13 @@ class DeltaReader:
                 pass  # the checkpoint interval has a default, and the vacuum rule is not evaluated
 
         configuration = None if metadata is None else metadata.get("configuration") or {}
-        checkpoint = self._checkpoint_health(s3, current_version, configuration)
+        checkpoint = self._checkpoint_health(snapshot.s3, version, configuration)
         return {
-            "current_version": current_version,
+            "current_version": version,
             **checkpoint,
-            **self._findings(current_version, checkpoint, configuration,
+            **self._findings(version, checkpoint, configuration,
                              (metadata or {}).get("partitionColumns") or [], None, history, quote_table),
-            "commits_searched": MAX_HEALTH_COMMITS,
-            "commits_skipped": commits_skipped,
-            "commits_without_info": commits_without_info,
-            "last_vacuum": _fmt_health_entry(last_vacuum),
-            "last_optimize": _fmt_health_entry(last_optimize),
-            "last_schema_change": _fmt_health_entry(last_schema_change),
+            **search.fields(),
         }
 
 
@@ -1148,34 +1132,31 @@ def _unread_commit(version: int) -> dict:
         "timestamp": None,
         "operation": "NOT READ",
         "user": "unknown",
-        "num_added_files": None,
-        "num_removed_files": None,
-        "num_output_rows": None,
-        "num_deleted_rows": None,
-        "execution_time_ms": None,
-        "size_bytes": None,
+        **_commit_metrics({}),
         "parameters": {"note": "Commit file is too large to read"},
     }
 
 
-def _finding_commit(entry: dict) -> findings.Commit:
-    operation = entry.get("operation") or ""
+def _finding_commit(commit: dict) -> findings.Commit:
+    """A commit for the health rules, from its commitInfo and version."""
+    operation = commit.get("operation") or ""
     return findings.Commit(
-        version=entry.get("version"),
-        timestamp=entry.get("timestamp"),
+        version=commit.get("version"),
+        timestamp=commit.get("timestamp"),
         operation=operation,
         removed_files=findings.removed_files(
-            operation, entry.get("operationParameters") or {}, _commit_metrics(entry)["num_removed_files"],
+            operation, commit.get("operationParameters") or {}, _commit_metrics(commit)["num_removed_files"],
         ),
     )
 
 
-def _fmt_health_entry(h: Optional[dict]) -> Optional[dict]:
-    if not h:
+def _health_commit(commit: Optional[dict]) -> Optional[dict]:
+    """A commit for the health API, from its commitInfo and version."""
+    if commit is None:
         return None
     return {
-        "version": h.get("version"),
-        "timestamp": h.get("timestamp"),
-        "operation": h.get("operation"),
-        "metrics": h.get("operationMetrics") or {},
+        "version": commit.get("version"),
+        "timestamp": commit.get("timestamp"),
+        "operation": commit.get("operation"),
+        "metrics": commit.get("operationMetrics") or {},
     }
