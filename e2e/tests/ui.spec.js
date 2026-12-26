@@ -1,4 +1,4 @@
-import { test, expect, ORDERS, BROKEN, CUSTOMERS, TYPES, MISSING, LATEST } from './fixtures.js'
+import { test, expect, open, changeAnswer, ORDERS, BROKEN, CUSTOMERS, TYPES, MISSING, LATEST } from './fixtures.js'
 
 const timeline = page => page.getByTestId('commit-timeline')
 const rows = page => timeline(page).getByTestId('commit-row')
@@ -31,6 +31,16 @@ async function expectOnlyAnError(page) {
     await expect(page.getByTestId(id)).toHaveCount(0)
   }
   await expect(page.getByTestId('path-bar')).not.toContainText('4 files')
+}
+
+/** Open the table browser at a prefix, and return it. */
+async function browse(page, prefix) {
+  await page.goto('/')
+  await page.getByRole('button', { name: 'browse' }).click()
+  const browser = page.getByTestId('s3-browser')
+  await browser.getByLabel('Bucket prefix').fill(prefix)
+  await browser.getByRole('button', { name: 'go', exact: true }).click()
+  return browser
 }
 
 /** True once the chart has drawn something on its canvas. */
@@ -67,7 +77,7 @@ test('entering a path shows the table', async ({ page }) => {
 test('three pages opened at once all load', async ({ context }) => {
   const pages = await Promise.all([ORDERS, ORDERS, BROKEN].map(async path => {
     const page = await context.newPage()
-    await page.goto(`/?${new URLSearchParams({ path })}`)
+    await open(page, path)
     return page
   }))
   for (const page of pages) {
@@ -115,11 +125,7 @@ test('the schema panel shows types, badges and comments without cutting them off
 })
 
 test('a table can be loaded from the S3 browser', async ({ page }) => {
-  await page.goto('/')
-  await page.getByRole('button', { name: 'browse' }).click()
-  const browser = page.getByTestId('s3-browser')
-  await browser.getByLabel('Bucket prefix').fill('s3://lake/')
-  await browser.getByRole('button', { name: 'go', exact: true }).click()
+  const browser = await browse(page, 's3://lake/')
   // Row names start with an icon, unlike the breadcrumbs
   await browser.getByRole('button', { name: /^\S+ ?team$/ }).click()
   await expect(browser.getByRole('button', { name: /broken\.delta$/ })).toBeVisible()
@@ -129,15 +135,6 @@ test('a table can be loaded from the S3 browser', async ({ page }) => {
   await expect(page.getByTestId('metric-total-rows')).toContainText('22')
   await expect(page.getByLabel('Table path')).toHaveValue(/^s3:\/\/lake\/team\/orders\.delta\/?$/)
 })
-
-async function browse(page, prefix) {
-  await page.goto('/')
-  await page.getByRole('button', { name: 'browse' }).click()
-  const browser = page.getByTestId('s3-browser')
-  await browser.getByLabel('Bucket prefix').fill(prefix)
-  await browser.getByRole('button', { name: 'go', exact: true }).click()
-  return browser
-}
 
 test('a table without the .delta suffix can be loaded from the S3 browser', async ({ page }) => {
   const browser = await browse(page, 's3://lake/raw/')
@@ -156,10 +153,7 @@ test('browsing into a table offers to load it', async ({ page }) => {
 })
 
 test('the S3 browser says when the list is incomplete', async ({ page }) => {
-  await page.route('**/api/browse?**', async route => {
-    const response = await route.fetch()
-    await route.fulfill({ response, json: { ...await response.json(), tables: [], dirs: [], truncated: true } })
-  })
+  await changeAnswer(page, 'browse', listing => ({ ...listing, tables: [], dirs: [], truncated: true }))
   const browser = await browse(page, 's3://lake/raw/')
   await expect(browser.getByTestId('browse-truncated')).toContainText('Enter a more specific prefix')
   await expect(browser).not.toContainText('no tables found here')
@@ -190,10 +184,7 @@ test('the timeline can be filtered by operation', async ({ page }) => {
 
 for (const [name, total, shown] of [['unknown', null, '—'], ['zero', 0, '0']]) {
   test(`a total row count that is ${name} is shown as ${shown}`, async ({ page }) => {
-    await page.route('**/api/info?**', async route => {
-      const response = await route.fetch()
-      await route.fulfill({ response, json: { ...await response.json(), total_rows: total } })
-    })
+    await changeAnswer(page, 'info', info => ({ ...info, total_rows: total }))
     await loadOrders(page)
     await expect(page.getByTestId('metric-total-rows').getByText(shown, { exact: true })).toBeVisible()
   })
@@ -223,7 +214,7 @@ test('a link restores the table, commit and filter, also after a reload', async 
     await expect(page).toHaveURL(url =>
       url.searchParams.get('path') === ORDERS && url.searchParams.get('op') === 'WRITE')
   }
-  await page.goto(`/?${new URLSearchParams({ path: ORDERS, v: '7', op: 'WRITE' })}`)
+  await open(page, ORDERS, { v: '7', op: 'WRITE' })
   await expectRestored()
   await page.reload()
   await expectRestored()
@@ -235,7 +226,7 @@ for (const slow of ['history', 'info']) {
       await new Promise(resolve => setTimeout(resolve, 800))
       await route.continue()
     })
-    await page.goto(`/?${new URLSearchParams({ path: ORDERS, v: '2' })}`)
+    await open(page, ORDERS, { v: '2' })
     await expect(selectedRow(page)).toContainText('v2')
     await expect(timeline(page)).toContainText('2 / 2')
   })
@@ -243,18 +234,18 @@ for (const slow of ['history', 'info']) {
 
 for (const v of ['abc', '', '-1', '1.5', '1e1']) {
   test(`an invalid version in a link is ignored: "${v}"`, async ({ page }) => {
-    await page.goto(`/?${new URLSearchParams({ path: ORDERS, v })}`)
+    await open(page, ORDERS, { v })
     await expectSelected(page, LATEST)
   })
 }
 
 test('a link to commit 0 works', async ({ page }) => {
-  await page.goto(`/?${new URLSearchParams({ path: ORDERS, v: '0' })}`)
+  await open(page, ORDERS, { v: '0' })
   await expectSelected(page, 0)
 })
 
 test('a link to a commit that is not in the history says so', async ({ page }) => {
-  await page.goto(`/?${new URLSearchParams({ path: ORDERS, v: '999' })}`)
+  await open(page, ORDERS, { v: '999' })
   await expect(page.getByTestId('commit-detail')).toContainText('v999 is not in the loaded history (v0 to v13)')
 })
 
@@ -315,13 +306,9 @@ for (const [name, checkpoint, metric, status] of [
 ]) {
   test(`the health panel shows a checkpoint that is ${name}`, async ({ page }) => {
     const [last_checkpoint_version, versions_since_checkpoint, checkpoint_interval, checkpoint_known] = checkpoint
-    await page.route('**/api/health?**', async route => {
-      const response = await route.fetch()
-      await route.fulfill({ response, json: {
-        ...await response.json(),
-        last_checkpoint_version, versions_since_checkpoint, checkpoint_interval, checkpoint_known,
-      } })
-    })
+    await changeAnswer(page, 'health', health => ({
+      ...health, last_checkpoint_version, versions_since_checkpoint, checkpoint_interval, checkpoint_known,
+    }))
     await loadOrders(page)
     await expect(page.getByTestId('health-last-checkpoint')).toContainText(metric)
     await expect(page.getByText(status)).toBeVisible()

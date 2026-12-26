@@ -23,4 +23,13 @@ export const test = base.extend({
   },
 })
 
+/** Open the page of a table, as a link does. params are further ones, such as v and op. */
+export const open = (page, path, params = {}) => page.goto(`/?${new URLSearchParams({ path, ...params })}`)
+
+/** Let the page get the answer of an endpoint after change has worked on it. */
+export const changeAnswer = (page, endpoint, change) => page.route(`**/api/${endpoint}?**`, async route => {
+  const response = await route.fetch()
+  await route.fulfill({ response, json: change(await response.json()) })
+})
+
 export { expect }

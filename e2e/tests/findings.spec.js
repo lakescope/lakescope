@@ -1,7 +1,6 @@
-import { test, expect, ORDERS, BROKEN, CUSTOMERS, SMALL_FILES } from './fixtures.js'
+import { test, expect, open, ORDERS, BROKEN, CUSTOMERS, SMALL_FILES } from './fixtures.js'
 
 const findings = page => page.getByTestId('findings')
-const open = (page, path) => page.goto(`/?${new URLSearchParams({ path })}`)
 
 for (const [name, path] of [['healthy table', ORDERS], ['table with one small file', CUSTOMERS]]) {
   test(`a ${name} has no problems`, async ({ page }) => {

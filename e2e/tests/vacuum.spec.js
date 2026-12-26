@@ -1,8 +1,7 @@
-import { test, expect, ORDERS, BROKEN, CUSTOMERS, NO_VACUUM_BROKEN } from './fixtures.js'
+import { test, expect, open, changeAnswer, ORDERS, BROKEN, CUSTOMERS, NO_VACUUM_BROKEN } from './fixtures.js'
 
 const metric = page => page.getByTestId('health-last-vacuum')
 const note = page => page.getByTestId('health-vacuum-note')
-const open = (page, path) => page.goto(`/?${new URLSearchParams({ path })}`)
 
 /** The color of an element, compared with the page's own red. */
 async function expectNotRed(page, locator) {
@@ -37,10 +36,7 @@ for (const [name, changes, value, status] of [
   ['the commits that could be read', { commits_skipped: 1 }, 'not found', '– vacuum not found'],
 ]) {
   test(`a VACUUM that is not in ${name} is not reported as a problem`, async ({ page }) => {
-    await page.route('**/api/health?**', async route => {
-      const response = await route.fetch()
-      await route.fulfill({ response, json: { ...await response.json(), ...changes } })
-    })
+    await changeAnswer(page, 'health', health => ({ ...health, ...changes }))
     await open(page, CUSTOMERS)
     await expectNoVacuum(page, value, status)
   })

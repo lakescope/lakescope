@@ -1,6 +1,5 @@
-import { test, expect, ORDERS, NO_COMMIT_INFO } from './fixtures.js'
+import { test, expect, open, changeAnswer, ORDERS, NO_COMMIT_INFO } from './fixtures.js'
 
-const open = (page, path) => page.goto(`/?${new URLSearchParams({ path })}`)
 const rows = page => page.getByTestId('commit-row')
 
 test('a commit without information is shown as unknown, and all versions are right', async ({ page }) => {
@@ -22,11 +21,8 @@ test('the filter keeps the versions of a table with an unknown commit', async ({
 })
 
 test('freshness is unknown if the newest commit does not say what it did', async ({ page }) => {
-  await page.route('**/api/history?**', async route => {
-    const response = await route.fetch()
-    const [newest, ...older] = await response.json()
-    await route.fulfill({ response, json: [{ ...newest, operation: 'UNKNOWN', timestamp: null }, ...older] })
-  })
+  await changeAnswer(page, 'history', ([newest, ...older]) =>
+    [{ ...newest, operation: 'UNKNOWN', timestamp: null }, ...older])
   await open(page, ORDERS)
   await expect(rows(page).first()).toContainText('UNKNOWN')
   await expect(page.getByTestId('metric-data-freshness')).toContainText('—')
