@@ -121,6 +121,7 @@ def _sendable(text: str) -> str:
 
 
 def _is_cut(value: Any) -> bool:
+    """Whether _short leaves out a part of the value."""
     return value is not None and len(str(value)) > MAX_TEXT_CHARS
 
 
@@ -135,6 +136,7 @@ def _fit(items: list, max_chars: int = MAX_LIST_CHARS) -> list:
 
 
 def _fit_dict(values: dict, max_chars: int = MAX_LIST_CHARS) -> dict:
+    """The first values as text, as many as fit in max_chars."""
     return dict(_fit([(_short(k), _short(v)) for k, v in values.items()], max_chars))
 
 
@@ -144,6 +146,7 @@ def _timestamp(entry: dict) -> Optional[int]:
 
 
 def _time(epoch_ms: Any) -> Optional[str]:
+    """A time as ISO 8601 (UTC), or None if it is unknown or not valid."""
     try:
         moment = datetime.fromtimestamp(epoch_ms / 1000, tz=timezone.utc)
     except (TypeError, ValueError, OverflowError, OSError):
@@ -254,20 +257,17 @@ def _commit(entry: dict) -> dict:
     }
 
 
-def _history(reader: DeltaReader, args: _HistoryArguments) -> dict:
-    since, until = _epoch_ms("since", args.since), _epoch_ms("until", args.until, end=True)
-    if since is not None and until is not None and since > until:
-        raise _InvalidArgument("since must not be later than until")
-    by_time = since is not None or until is not None
-    filtered = by_time or args.operation is not None
-    # Without a filter no more are needed. Each commit can cost an S3 request
-    wanted = MAX_HISTORY_COMMITS if filtered else args.limit
-    with reader.one_version() as version:
-        searched = reader.get_history(limit=wanted)
+def _match(
+    entries: list[dict], operation: Optional[str], since: Optional[float], until: Optional[float],
+) -> tuple[list[dict], int, int]:
+    """Filter history entries by operation, in upper case, and period. None means no limit.
 
-    operation = args.operation and args.operation.strip().upper()
+    Returns the matching entries, how many could not be compared because their operation or time is unknown, and
+    how many have an operation that contains the text, whatever their time.
+    """
+    by_time = since is not None or until is not None
     matching, undecided, named = [], 0, 0
-    for entry in searched:
+    for entry in entries:
         time = _timestamp(entry)
         unnamed = entry["operation"] in ("NOT READ", "UNKNOWN")  # how the reader marks what it does not know
         if operation and not unnamed:
@@ -281,11 +281,47 @@ def _history(reader: DeltaReader, args: _HistoryArguments) -> dict:
             undecided += 1
             continue
         matching.append(entry)
+    return matching, undecided, named
+
+
+def _older_commits_note(
+    version: int, oldest: dict, wanted: int, since: Optional[float], filtered: bool,
+) -> str:
+    """What the answer lacks about the commits before the oldest one that was searched."""
+    first = oldest["version"]
+    if version - first + 1 < wanted:
+        return (f"The details that could be read start at version {first}. Older commits are no longer in "
+                "the log, so nothing is known about them.")
+    # A period that begins after the oldest commit searched does not rule out older ones: the time of a commit
+    # comes from the clock of its writer, so it need not grow with the version
+    time = _timestamp(oldest)
+    if since is not None and time is not None and time < since:
+        return (f"Only the newest {wanted:,} commits were searched, back to version {first}, which is from "
+                f"before the period. One of the {first:,} older commits can only be in the period if the "
+                "clock of its writer was wrong.")
+    if filtered:
+        return (f"Only the newest {wanted:,} commits were searched, back to version {first}. There are "
+                f"{first:,} older ones, which may match as well.")
+    return (f"There are {first:,} older commits, before version {first}. This answer does not "
+            "include them.")
+
+
+def _history(reader: DeltaReader, args: _HistoryArguments) -> dict:
+    since, until = _epoch_ms("since", args.since), _epoch_ms("until", args.until, end=True)
+    if since is not None and until is not None and since > until:
+        raise _InvalidArgument("since must not be later than until")
+    filtered = since is not None or until is not None or args.operation is not None
+    # Without a filter no more are needed. Each commit can cost an S3 request
+    wanted = MAX_HISTORY_COMMITS if filtered else args.limit
+    with reader.one_version() as version:
+        searched = reader.get_history(limit=wanted)
+
+    operation = args.operation and args.operation.strip().upper()
+    matching, undecided, named = _match(searched, operation, since, until)
     commits = _fit([_commit(entry) for entry in matching[:args.limit]])
 
     notes = []
     oldest = searched[-1]["version"] if searched else None
-    oldest_time = _timestamp(searched[-1]) if searched else None
     if len(commits) < len(matching):
         notes.append(f"Only the newest {len(commits)} of {len(matching)} matching commits are included. Ask for a "
                      "shorter period or one operation to see the others.")
@@ -298,21 +334,7 @@ def _history(reader: DeltaReader, args: _HistoryArguments) -> dict:
     if unreadable > 0:
         notes.append(f"{unreadable} commits have no details in the log that could be read. They are not included.")
     if oldest:
-        # A period that begins after the oldest commit searched does not rule out older ones: the time of a commit
-        # comes from the clock of its writer, so it need not grow with the version
-        if version - oldest + 1 < wanted:
-            notes.append(f"The details that could be read start at version {oldest}. Older commits are no longer in "
-                         "the log, so nothing is known about them.")
-        elif since is not None and oldest_time is not None and oldest_time < since:
-            notes.append(f"Only the newest {wanted:,} commits were searched, back to version {oldest}, which is from "
-                         f"before the period. One of the {oldest:,} older commits can only be in the period if the "
-                         "clock of its writer was wrong.")
-        elif filtered:
-            notes.append(f"Only the newest {wanted:,} commits were searched, back to version {oldest}. There are "
-                         f"{oldest:,} older ones, which may match as well.")
-        else:
-            notes.append(f"There are {oldest:,} older commits, before version {oldest}. This answer does not "
-                         "include them.")
+        notes.append(_older_commits_note(version, searched[-1], wanted, since, filtered))
     if operation and searched and not named:
         notes.append("None of the commits that were searched has an operation whose name contains this text. The names "
                      "depend on the program that wrote the commit. Ask without operation to see those in use.")
@@ -381,8 +403,7 @@ def _file_sizes(reader: DeltaReader, args: _NoArguments) -> dict:
     }
 
 
-def _health(reader: DeltaReader, args: _NoArguments) -> dict:
-    health = reader.get_health(quote_table=False)
+def _health_notes(health: dict) -> list[str]:
     notes = []
     if health["not_evaluated"]:
         notes.append("Some checks could not be done; see not_evaluated. No finding does not mean no problem there.")
@@ -402,11 +423,17 @@ def _health(reader: DeltaReader, args: _NoArguments) -> dict:
         notes.append("The last checkpoint could not be determined.")
     elif health["last_checkpoint_version"] is None:
         notes.append("The table has no checkpoint.")
+    return notes
 
-    def event(entry: Optional[dict]) -> Optional[dict]:
-        return entry and {"version": entry["version"], "time": _time(_timestamp(entry)),
-                          "operation": _short(entry["operation"])}
 
+def _event(commit: Optional[dict]) -> Optional[dict]:
+    """The last VACUUM, OPTIMIZE or schema change, if there is one."""
+    return commit and {"version": commit["version"], "time": _time(_timestamp(commit)),
+                       "operation": _short(commit["operation"])}
+
+
+def _health(reader: DeltaReader, args: _NoArguments) -> dict:
+    health = reader.get_health(quote_table=False)
     return {
         "table_version": health["current_version"],
         "findings": [{
@@ -420,13 +447,13 @@ def _health(reader: DeltaReader, args: _NoArguments) -> dict:
         "last_checkpoint_version": health["last_checkpoint_version"],
         "versions_since_checkpoint": health["versions_since_checkpoint"],
         "checkpoint_interval": health["checkpoint_interval"],
-        "last_vacuum": event(health["last_vacuum"]),
-        "last_optimize": event(health["last_optimize"]),
-        "last_schema_change": event(health["last_schema_change"]),
+        "last_vacuum": _event(health["last_vacuum"]),
+        "last_optimize": _event(health["last_optimize"]),
+        "last_schema_change": _event(health["last_schema_change"]),
         "commit_search_limit": health["commits_searched"],
         "commits_skipped": health["commits_skipped"],
         "commits_without_info": health["commits_without_info"],
-        "notes": notes,
+        "notes": _health_notes(health),
     }
 
 
