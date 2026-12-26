@@ -444,7 +444,12 @@ class Assistant:
     def end(self) -> None:
         self._timer.cancel()
         self.process.kill()
-        self.process.communicate()
+        self.process.wait()
+        for pipe in (self.process.stdin, self.process.stdout):
+            try:
+                pipe.close()
+            except BrokenPipeError:
+                pass  # what was not sent yet does not matter any more
 
 
 @pytest.fixture
