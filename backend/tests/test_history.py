@@ -4,9 +4,8 @@ import json
 
 import pyarrow as pa
 import pytest
-from conftest import BROKEN_CHECKPOINT_TABLE, BUCKET, TABLE
+from conftest import BROKEN_CHECKPOINT_TABLE, BUCKET, TABLE, get_json, write_commits
 from deltalake import DeltaTable, write_deltalake
-from test_checkpoints import _write_commits
 
 from lakescope import delta_reader, main
 from lakescope.delta_reader import DeltaReader, _commit_metrics
@@ -104,12 +103,6 @@ def publish(request, s3, tmp_path, monkeypatch):
     return to_s3 if request.param == "s3" else to_disk
 
 
-def _get(client, endpoint: str, path: str, **params):
-    res = client.get(f"/api/{endpoint}", params={"path": path, **params})
-    assert res.status_code == 200, res.text
-    return res.json()
-
-
 def _replace(folder, version: int, *actions: dict) -> None:
     (folder / "_delta_log" / f"{version:020d}.json").write_text("\n".join(json.dumps(a) for a in actions))
 
@@ -125,7 +118,7 @@ def test_a_commit_without_info_is_unknown_and_moves_no_versions(client, publish,
         break_checkpoint(tmp_path)
     path = publish(tmp_path)
 
-    commits = _get(client, "history", path)
+    commits = get_json(client, "history", path)
     assert [(c["version"], c["operation"]) for c in commits] == [
         (5, "WRITE"), (4, "UNKNOWN"), (3, "OPTIMIZE"), (2, "WRITE"), (1, "WRITE"), (0, "WRITE"),
     ]
@@ -135,9 +128,9 @@ def test_a_commit_without_info_is_unknown_and_moves_no_versions(client, publish,
         "execution_time_ms": None, "size_bytes": None,
         "parameters": {"note": "The log has no information about this commit"},
     }
-    assert [c["version"] for c in _get(client, "history", path, limit=3)] == [5, 4, 3]
+    assert [c["version"] for c in get_json(client, "history", path, limit=3)] == [5, 4, 3]
 
-    health = _get(client, "health", path)
+    health = get_json(client, "health", path)
     assert health["last_optimize"]["version"] == 3
     assert (health["commits_without_info"], health["commits_skipped"]) == (1, 0)
 
@@ -145,15 +138,15 @@ def test_a_commit_without_info_is_unknown_and_moves_no_versions(client, publish,
 @pytest.mark.parametrize("broken", [False, True])
 @pytest.mark.parametrize("missing", [[0], [5], [2, 3], [0, 1, 2, 3, 4, 5]])
 def test_versions_wherever_the_info_is_missing(client, publish, tmp_path, missing, broken):
-    _write_commits(tmp_path, 0, 5)
+    write_commits(tmp_path, 0, 5)
     DeltaTable(str(tmp_path)).create_checkpoint()
     for v in missing:
         actions = [json.loads(line) for line in (tmp_path / "_delta_log" / f"{v:020d}.json").read_text().splitlines()]
         _replace(tmp_path, v, *([a for a in actions if "commitInfo" not in a] or [TXN]))
     if broken:
         break_checkpoint(tmp_path)
-    commits = _get(client, "history", publish(tmp_path))
-    # _write_commits uses the version as the timestamp
+    commits = get_json(client, "history", publish(tmp_path))
+    # write_commits uses the version as the timestamp
     assert [(c["version"], c["timestamp"]) for c in commits] == [
         (v, None if v in missing else v) for v in range(5, -1, -1)
     ]
@@ -161,21 +154,21 @@ def test_versions_wherever_the_info_is_missing(client, publish, tmp_path, missin
 
 @pytest.mark.parametrize("broken", [False, True])
 def test_versions_of_a_log_that_was_cleaned_up(client, publish, tmp_path, broken):
-    _write_commits(tmp_path, 0, 5)
+    write_commits(tmp_path, 0, 5)
     DeltaTable(str(tmp_path)).create_checkpoint()
     _replace(tmp_path, 4, TXN)
     for v in range(3):
         (tmp_path / "_delta_log" / f"{v:020d}.json").unlink()
     if broken:
         break_checkpoint(tmp_path)
-    commits = _get(client, "history", publish(tmp_path))
+    commits = get_json(client, "history", publish(tmp_path))
     assert [(c["version"], c["timestamp"]) for c in commits] == [(5, 5), (4, None), (3, 3)]
 
 
 @pytest.mark.parametrize("broken", [False, True])
 def test_the_vacuum_rule_names_the_right_commit(client, publish, tmp_path, broken):
     """Timestamps are in 1970, so the removal is older than any retention period."""
-    _write_commits(tmp_path, 0, 5)
+    write_commits(tmp_path, 0, 5)
     DeltaTable(str(tmp_path)).create_checkpoint()
     _replace(tmp_path, 2, {"commitInfo": {
         "timestamp": 2, "operation": "DELETE", "operationParameters": {}, "operationMetrics": {"numRemovedFiles": "3"},
@@ -187,7 +180,8 @@ def test_the_vacuum_rule_names_the_right_commit(client, publish, tmp_path, broke
     _replace(tmp_path, 4, TXN)
     if broken:
         break_checkpoint(tmp_path)
-    [finding] = [f for f in _get(client, "health", publish(tmp_path))["findings"] if f["id"] == "no_recent_vacuum"]
+    health = get_json(client, "health", publish(tmp_path))
+    [finding] = [f for f in health["findings"] if f["id"] == "no_recent_vacuum"]
     assert finding["explanation"].startswith("Version 2 removed 3 files")
 
 
@@ -197,43 +191,43 @@ def test_a_commit_without_info_makes_the_vacuum_rule_unsure(client, publish, tmp
     if broken:
         DeltaTable(str(tmp_path)).create_checkpoint()
         break_checkpoint(tmp_path)
-    reasons = {n["id"]: n["reason"] for n in _get(client, "health", publish(tmp_path))["not_evaluated"]}
+    reasons = {n["id"]: n["reason"] for n in get_json(client, "health", publish(tmp_path))["not_evaluated"]}
     assert reasons["no_recent_vacuum"] == "The time of commit 4 is unknown."
 
 
 @pytest.mark.parametrize("broken", [False, True])
 @pytest.mark.parametrize("info", [{}, {"timestamp": 3}, {"timestamp": 3, "operation": None}])
 def test_incomplete_info(client, publish, tmp_path, info, broken):
-    _write_commits(tmp_path, 0, 5)
+    write_commits(tmp_path, 0, 5)
     DeltaTable(str(tmp_path)).create_checkpoint()
     _replace(tmp_path, 3, TXN, {"commitInfo": info})
     if broken:
         break_checkpoint(tmp_path)
     path = publish(tmp_path)
-    commits = _get(client, "history", path)
+    commits = get_json(client, "history", path)
     assert [c["version"] for c in commits] == [5, 4, 3, 2, 1, 0]
     assert (commits[2]["operation"], commits[2]["timestamp"]) == ("UNKNOWN", info.get("timestamp"))
-    assert _get(client, "health", path)["commits_without_info"] == 1
+    assert get_json(client, "health", path)["commits_without_info"] == 1
 
 
 @pytest.mark.parametrize("broken", [False, True])
 def test_a_line_separator_inside_a_value_does_not_end_the_line(client, publish, tmp_path, broken):
-    _write_commits(tmp_path, 0, 2)
+    write_commits(tmp_path, 0, 2)
     DeltaTable(str(tmp_path)).create_checkpoint()
     line = json.dumps({"commitInfo": {"timestamp": 1, "operation": "WRITE", "userName": "a\u2028b"}}, ensure_ascii=False)
     (tmp_path / "_delta_log" / f"{1:020d}.json").write_text(line, encoding="utf-8")
     if broken:
         break_checkpoint(tmp_path)
-    assert _get(client, "history", publish(tmp_path))[1]["user"] == "a\u2028b"
+    assert get_json(client, "history", publish(tmp_path))[1]["user"] == "a\u2028b"
 
 
 def test_commit_info_is_found_after_other_actions(client, tmp_path, monkeypatch):
     """Also across the parts in which a file is read."""
     monkeypatch.setattr(delta_reader, "LOG_CHUNK_BYTES", 7)
     monkeypatch.setattr(main, "LOCAL_ROOT", tmp_path.resolve())
-    _write_commits(tmp_path, 0, 2)
+    write_commits(tmp_path, 0, 2)
     _replace(tmp_path, 1, TXN, TXN, {"commitInfo": {"timestamp": 1, "operation": "MERGE"}}, TXN)
-    commits = _get(client, "history", tmp_path.resolve().as_posix())
+    commits = get_json(client, "history", tmp_path.resolve().as_posix())
     assert [(c["version"], c["operation"]) for c in commits] == [(2, "WRITE"), (1, "MERGE"), (0, "WRITE")]
 
 
@@ -248,7 +242,7 @@ def test_only_the_start_of_a_large_commit_is_read(client, publish, tmp_path, mon
     """commitInfo is used if it is there. Otherwise the commit is NOT READ, not UNKNOWN."""
     monkeypatch.setattr(delta_reader, "MAX_LOG_FILE_BYTES", 1000)
     monkeypatch.setattr(delta_reader, "LOG_CHUNK_BYTES", 300)
-    _write_commits(tmp_path, 0, 5)
+    write_commits(tmp_path, 0, 5)
     DeltaTable(str(tmp_path)).create_checkpoint()
     append = {"timestamp": 1, "operation": "MERGE", "operationParameters": {"mode": "Append"}}  # removes nothing
     info = {"commitInfo": append}
@@ -259,12 +253,12 @@ def test_only_the_start_of_a_large_commit_is_read(client, publish, tmp_path, mon
     _replace(tmp_path, 2, TXN, big)
     path = publish(tmp_path)
 
-    commits = _get(client, "history", path)
+    commits = get_json(client, "history", path)
     assert [(c["version"], c["operation"]) for c in commits] == [
         (5, "WRITE"), (4, "MERGE"), (3, "NOT READ"), (2, "NOT READ"), (1, "WRITE"), (0, "WRITE"),
     ]
     assert commits[2]["parameters"] == {"note": "Commit file is too large to read"}
-    health = _get(client, "health", path)
+    health = get_json(client, "health", path)
     assert (health["commits_skipped"], health["commits_without_info"]) == (2, 0)
     reasons = {n["id"]: n["reason"] for n in health["not_evaluated"]}
     assert reasons["no_recent_vacuum"] == "The details of commit 3 could not be read."
@@ -272,12 +266,12 @@ def test_only_the_start_of_a_large_commit_is_read(client, publish, tmp_path, mon
 
 @pytest.mark.parametrize("extra, operation", [(0, "UNKNOWN"), (1, "NOT READ")])
 def test_the_size_limit_of_a_commit(client, tmp_path, monkeypatch, extra, operation):
-    _write_commits(tmp_path, 0, 1)
+    write_commits(tmp_path, 0, 1)
     _replace(tmp_path, 1, TXN)
     size = (tmp_path / "_delta_log" / f"{1:020d}.json").stat().st_size
     monkeypatch.setattr(delta_reader, "MAX_LOG_FILE_BYTES", size - extra)
     monkeypatch.setattr(main, "LOCAL_ROOT", tmp_path.resolve())
-    assert _get(client, "history", tmp_path.resolve().as_posix())[0]["operation"] == operation
+    assert get_json(client, "history", tmp_path.resolve().as_posix())[0]["operation"] == operation
 
 
 @pytest.mark.parametrize("limit, lines", [(4, [b"ab"]), (6, [b"ab", b"cd"]), (7, [b"ab", b"cd", b"e"])])

@@ -8,10 +8,9 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 from botocore.exceptions import ReadTimeoutError
-from conftest import BROKEN_CHECKPOINT_TABLE, BUCKET, TABLE
-from deltalake import DeltaTable
+from conftest import BROKEN_CHECKPOINT_TABLE, BUCKET, TABLE, TABLE_ENDPOINTS, write_commits
+from deltalake import DeltaTable, write_deltalake
 from fastapi.testclient import TestClient
-from test_checkpoints import _write_commits
 from werkzeug.serving import WSGIRequestHandler
 
 from lakescope import delta_reader, main, snapshots
@@ -22,11 +21,8 @@ from lakescope.sample_data.tables import (
     break_checkpoint,
     remove_commit_info,
     upload,
-    write_deltalake,
 )
 from lakescope.snapshots import Once, SharedList, SnapshotStore, parse_max_tables
-
-ENDPOINTS = ["info", "history", "schema", "files", "health"]
 
 
 @pytest.fixture
@@ -35,20 +31,6 @@ def requests(monkeypatch):
     monkeypatch.setattr(main, "AWS_REGION", "us-east-1")  # finding the region would take requests too
     seen = []
     monkeypatch.setattr(WSGIRequestHandler, "log_request", lambda self, *args: seen.append(self.requestline))
-    return seen
-
-
-@pytest.fixture
-def loads(monkeypatch):
-    """The paths of the tables that are loaded completely."""
-    seen = []
-    original = DeltaReader._load
-
-    def load(self):
-        seen.append(self.path)
-        return original(self)
-
-    monkeypatch.setattr(DeltaReader, "_load", load)
     return seen
 
 
@@ -74,7 +56,8 @@ def table(request, s3, tmp_path, monkeypatch):
 
 def _view(client, *paths) -> list[dict]:
     """Open pages the way the UI does, with all requests at once. Returns the results of each page."""
-    calls = [(e, {"path": path, **({"limit": 200} if e == "history" else {})}) for path in paths for e in ENDPOINTS]
+    calls = [(endpoint, {"path": path, **({"limit": 200} if endpoint == "history" else {})})
+             for path in paths for endpoint in TABLE_ENDPOINTS]
     with ThreadPoolExecutor(len(calls)) as pool:
         responses = list(pool.map(
             lambda call: TestClient(client.app, base_url="http://localhost").get(f"/api/{call[0]}", params=call[1]),
@@ -82,7 +65,7 @@ def _view(client, *paths) -> list[dict]:
         ))
     assert [r.status_code for r in responses] == [200] * len(calls)
     results = [r.json() for r in responses]
-    return [dict(zip(ENDPOINTS, results[i:i + 5])) for i in range(0, len(results), 5)]
+    return [dict(zip(TABLE_ENDPOINTS, results[i:i + 5])) for i in range(0, len(results), 5)]
 
 
 def _versions(page: dict) -> tuple:
@@ -98,7 +81,7 @@ def _live_paths(folder) -> set[str]:
 
 
 def test_a_page_view_reads_a_long_log_once(s3, client, tmp_path, requests, loads):
-    _write_commits(tmp_path, 0, 259)
+    write_commits(tmp_path, 0, 259)
     upload(s3, tmp_path, BUCKET, "snapshots/long")
     path = f"s3://{BUCKET}/snapshots/long"
     requests.clear()
@@ -184,7 +167,7 @@ def test_a_commit_without_info_costs_no_more_requests(s3, client, tmp_path, requ
     counts = []
     for name in ("all-info", "one-without"):
         folder = tmp_path / name
-        _write_commits(folder, 0, 59)
+        write_commits(folder, 0, 59)
         DeltaTable(str(folder)).create_checkpoint()
         if name == "one-without":
             (folder / "_delta_log" / f"{30:020d}.json").write_text('{"txn": {"appId": "a", "version": 1}}')
@@ -328,7 +311,7 @@ def test_a_failed_load_is_shared_but_not_kept(client, monkeypatch):
     with ThreadPoolExecutor(5) as pool:
         statuses = list(pool.map(
             lambda e: TestClient(client.app, base_url="http://localhost").get(f"/api/{e}", params={"path": TABLE}),
-            ENDPOINTS,
+            TABLE_ENDPOINTS,
         ))
     assert [r.status_code for r in statuses] == [500] * 5
     assert calls == [TABLE]

@@ -2,11 +2,11 @@
 import json
 
 import pytest
-from conftest import BUCKET
+from conftest import BUCKET, get_json
 from deltalake import DeltaTable
 
-from lakescope.sample_data.tables import TYPES_KEY, break_checkpoint, build_types, upload
 from lakescope.delta_reader import _format_type
+from lakescope.sample_data.tables import TYPES_KEY, break_checkpoint, build_types, upload
 
 
 def _field(name, type_, nullable=True):
@@ -23,12 +23,6 @@ def _array(element):
 
 def _map(key, value):
     return {"type": "map", "keyType": key, "valueType": value, "valueContainsNull": True}
-
-
-def _get(client, endpoint, path):
-    res = client.get(f"/api/{endpoint}", params={"path": path})
-    assert res.status_code == 200, res.text
-    return res.json()
 
 
 @pytest.mark.parametrize("type_, text", [
@@ -62,7 +56,7 @@ def test_format_deeply_nested_type():
 
 
 def test_schema_of_real_types(client):
-    fields = _get(client, "schema", f"s3://{BUCKET}/{TYPES_KEY}")
+    fields = get_json(client, "schema", f"s3://{BUCKET}/{TYPES_KEY}")
     assert [(f["name"], f["type"], f["nullable"]) for f in fields] == [
         ("id", "long", False),
         ("amount", "decimal(18,2)", True),
@@ -85,8 +79,8 @@ def test_normal_and_fallback_schemas_are_identical(s3, client, tmp_path):
     upload(s3, table, BUCKET, "schema/types-broken")
     path = f"s3://{BUCKET}/schema/types-broken"
 
-    assert _get(client, "info", path)["num_files"] is None  # the fallback was used
-    assert _get(client, "schema", path) == _get(client, "schema", f"s3://{BUCKET}/{TYPES_KEY}")
+    assert get_json(client, "info", path)["num_files"] is None  # the fallback was used
+    assert get_json(client, "schema", path) == get_json(client, "schema", f"s3://{BUCKET}/{TYPES_KEY}")
 
 
 def test_a_table_with_an_unknown_type_loads(s3, client):
@@ -104,8 +98,8 @@ def test_a_table_with_an_unknown_type_loads(s3, client):
                   Body="\n".join(json.dumps(a) for a in actions).encode())
     path = f"s3://{BUCKET}/schema/unknown"
 
-    assert [f["type"] for f in _get(client, "schema", path)] == ["long", "hologram(3)"]
-    assert _get(client, "info", path)["version"] == 0
-    assert _get(client, "history", path)[0]["operation"] == "CREATE TABLE"
-    assert _get(client, "health", path)["current_version"] == 0
-    assert "type LakeScope does not know" in _get(client, "files", path)["error"]
+    assert [f["type"] for f in get_json(client, "schema", path)] == ["long", "hologram(3)"]
+    assert get_json(client, "info", path)["version"] == 0
+    assert get_json(client, "history", path)[0]["operation"] == "CREATE TABLE"
+    assert get_json(client, "health", path)["current_version"] == 0
+    assert "type LakeScope does not know" in get_json(client, "files", path)["error"]

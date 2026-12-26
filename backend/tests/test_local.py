@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 
 import pytest
+from conftest import TABLE_ENDPOINTS
 from fastapi.testclient import TestClient
 
 from lakescope import delta_reader, main
@@ -17,8 +18,6 @@ from lakescope.sample_data.tables import (
     build_customers,
     build_small_files,
 )
-
-TABLE_ENDPOINTS = ["info", "history", "schema", "files", "health"]
 
 
 @pytest.fixture(scope="module")
