@@ -386,6 +386,22 @@ def test_new_commits_after_a_stopped_search(server, storage, tmp_path, monkeypat
     assert max(storage.reads.values()) == 1
 
 
+def test_a_later_view_goes_on_after_the_time_limit(server, storage, tmp_path, monkeypatch):
+    monkeypatch.setattr(snapshots, "REUSE_SECONDS", 0)
+    monkeypatch.setattr(delta_reader, "MAX_METADATA_SECONDS", 1)
+    storage.held_below = LAST + 1
+    table = make_table(tmp_path / "slow")
+    view = server.ask("/api/info", table)
+    until(lambda: storage.held == HISTORY_READS, "the first commits are being read")
+    time.sleep(1.1)
+    storage.release()
+    assert f"stopped after 1 seconds, at version {LAST - HISTORY_READS}," in answer(view)["metadata_error"]
+
+    monkeypatch.setattr(delta_reader, "MAX_METADATA_SECONDS", 60)
+    assert [field["name"] for field in server.get("/api/schema", table)] == ["id"]
+    assert storage.versions("slow") == list(range(LAST + 1))
+
+
 def test_history_stops_when_the_client_has_disconnected(server, storage, tmp_path):
     table = make_table(tmp_path / "slow", HELD_BELOW - 1)
     view = server.ask("/api/history", table)
