@@ -140,7 +140,7 @@ def test_fallback_finds_the_current_version_of_a_long_log(s3, monkeypatch):
     asked = []
     monkeypatch.setattr(reader, "_list_log",
                         lambda s3, from_version, max_results: asked.append(max_results) or ({0: None}, True))
-    assert reader._current_version_from_s3(s3) == (0, True)
+    assert reader._current_version_from_s3(s3) == (0, True, None)
     assert asked == [delta_reader.MAX_LOG_OBJECTS]
 
 

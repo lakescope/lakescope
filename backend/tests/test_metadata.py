@@ -314,4 +314,4 @@ def test_only_commits_that_other_panels_need_are_kept(client, publish, tmp_path,
     path = publish(folder)
     assert _shown(client, path)[5] == ["id"]
     snapshot = main.SNAPSHOTS.get(path, lambda previous: previous)
-    assert sorted(snapshot._commits) == list(range(80, 100))
+    assert sorted(snapshot.log.commits) == list(range(80, 100))

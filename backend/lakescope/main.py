@@ -3,11 +3,14 @@ import mimetypes
 import os
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
-from typing import Annotated, Callable, Optional, TypeVar
+from typing import Annotated, Any, Callable, Optional, TypeVar
+from weakref import WeakValueDictionary
 
+import anyio
+import anyio.lowlevel
 import boto3
 from botocore.config import Config as BotoConfig
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.staticfiles import StaticFiles
 
@@ -28,6 +31,7 @@ from lakescope.s3_paths import (
     split_s3_uri,
     validate_table_uri,
 )
+from lakescope.searches import RequestGone, run_while_wanted
 from lakescope.snapshots import SnapshotStore, parse_max_tables
 
 logs.configure(logging.INFO)
@@ -56,6 +60,11 @@ UI_DIR = Path(__file__).parent / "static"
 MAX_BROWSE_FOLDERS = 1000   # folders returned; each one costs an S3 request to see if it is a table
 MAX_BROWSE_PAGES = 10       # listing pages read, of up to 1000 files and folders each
 BROWSE_CHECKS = 16          # folders checked at the same time
+
+# Limits on the threads that requests about tables hold, as some of them wait long for a slow table. Browsing and
+# the files of the UI use other threads, and /health none
+MAX_SAME_REQUESTS = 4       # for one endpoint and table. More wait for their turn, without a thread
+MAX_TABLE_THREADS = 400     # for all tables together
 
 T = TypeVar("T")
 
@@ -89,6 +98,8 @@ def _respond(action: str, fn: Callable[[], T]) -> T:
         raise HTTPException(status_code=403, detail=str(e))
     except (MetadataUnknown, NoCredentials) as e:
         raise HTTPException(status_code=500, detail=str(e))
+    except RequestGone:
+        raise HTTPException(status_code=499)  # for the log only, as nobody gets this answer
     except BaseException as e:
         if not is_failure(e):
             raise
@@ -106,34 +117,71 @@ app.add_middleware(TrustedHostMiddleware, allowed_hosts=ALLOWED_HOSTS, www_redir
 TablePath = Annotated[str, Query(max_length=2048)]
 
 
+# Limiters belong to one event loop. Those for one endpoint and table are kept while a request uses them
+_same_requests: anyio.lowlevel.RunVar[WeakValueDictionary] = anyio.lowlevel.RunVar("same_requests")
+_table_threads: anyio.lowlevel.RunVar[anyio.CapacityLimiter] = anyio.lowlevel.RunVar("table_threads")
+
+
+def _limiters(endpoint: str, path: str) -> tuple[anyio.CapacityLimiter, anyio.CapacityLimiter]:
+    """The limiter for one endpoint and table, and the one for all of them."""
+    try:
+        same_requests, table_threads = _same_requests.get(), _table_threads.get()
+    except LookupError:
+        same_requests, table_threads = WeakValueDictionary(), anyio.CapacityLimiter(MAX_TABLE_THREADS)
+        _same_requests.set(same_requests)
+        _table_threads.set(table_threads)
+    # Not checked yet, but only compared. A wrong path just gets a limiter of its own
+    key = endpoint, (path or DEFAULT_TABLE_PATH).rstrip("/")
+    limiter = same_requests.get(key)
+    if limiter is None:
+        limiter = same_requests[key] = anyio.CapacityLimiter(MAX_SAME_REQUESTS)
+    return limiter, table_threads
+
+
+async def _respond_about_table(request: Request, action: str, path: str, read: Callable[[DeltaReader], Any]) -> Any:
+    """Answer with what read returns for the table. A slow table does not keep requests for others waiting, and the
+    work stops soon after the client has closed the connection."""
+    async def disconnected() -> None:
+        while (await request.receive())["type"] != "http.disconnect":
+            pass
+
+    same_requests, table_threads = _limiters(request.url.path, path)
+    try:
+        return await run_while_wanted(
+            lambda: _respond(action, lambda: read(make_reader(path))), disconnected, same_requests, table_threads)
+    except RequestGone:  # before it was its turn
+        raise HTTPException(status_code=499)
+
+
 @app.get("/health")
-def health():
+async def health():
+    """Uses no thread, so it answers however busy the others are."""
     return {"status": "ok"}
 
 
 @app.get("/api/info")
-def info(path: TablePath = ""):
-    return _respond("Reading table info", lambda: make_reader(path).get_info())
+async def info(request: Request, path: TablePath = ""):
+    return await _respond_about_table(request, "Reading table info", path, DeltaReader.get_info)
 
 
 @app.get("/api/history")
-def history(limit: Annotated[int, Query(ge=1, le=1000)] = 100, path: TablePath = ""):
-    return _respond("Reading history", lambda: make_reader(path).get_history(limit=limit))
+async def history(request: Request, limit: Annotated[int, Query(ge=1, le=1000)] = 100, path: TablePath = ""):
+    return await _respond_about_table(request, "Reading history", path, lambda reader: reader.get_history(limit=limit))
 
 
 @app.get("/api/schema")
-def schema(path: TablePath = ""):
-    return _respond("Reading schema", lambda: make_reader(path).get_schema())
+async def schema(request: Request, path: TablePath = ""):
+    return await _respond_about_table(request, "Reading schema", path, DeltaReader.get_schema)
 
 
 @app.get("/api/files")
-def files(path: TablePath = ""):
-    return _respond("Reading files", lambda: make_reader(path).get_files())
+async def files(request: Request, path: TablePath = ""):
+    return await _respond_about_table(request, "Reading files", path, DeltaReader.get_files)
 
 
 @app.get("/api/health")
-def table_health(path: TablePath = ""):
-    return _respond("Reading table health", lambda: make_reader(path).get_health())
+async def table_health(request: Request, path: TablePath = ""):
+    return await _respond_about_table(request, "Reading table health", path, DeltaReader.get_health)
 
 
 @app.get("/api/browse")

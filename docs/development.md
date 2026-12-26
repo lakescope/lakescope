@@ -44,6 +44,8 @@ The reader lives in `backend/lakescope/delta_reader.py`. Swap `DeltaTable` for a
 
 Endpoints read from a snapshot: one version of a table that several requests share (`TableSnapshot`, or `LogSnapshot` when only the JSON log can be read). `backend/lakescope/snapshots.py` keeps them. Never change a snapshot after it is made; a `DeltaTable` changes when it is updated, so copy what an endpoint needs into the snapshot instead.
 
+A request about a table runs in a thread, through `_respond_about_table` in `main.py`. When its client is gone, the thread has to stop by itself: call `check_wanted()` from `backend/lakescope/searches.py` between the steps of long work. Work that several requests wait for, such as the search for the metadata, belongs in a `SharedSearch`, which ends with the last of them.
+
 The tools of the [MCP server](mcp.md) are in `backend/lakescope/mcp_server.py`. They call the same reader through the same checks as the endpoints. A new tool must not accept a path, must say in `notes` what is unknown or left out, and may return text that others wrote to the table only in a field named after it. To test the command with a real client:
 
 ```bash
