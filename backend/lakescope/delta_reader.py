@@ -159,9 +159,22 @@ def _is_checkpoint_error(e: Exception) -> bool:
     msg = str(e).lower()
     return (
         "parquet" in msg or "get_byte_ranges" in msg or "decoding response body" in msg
+        or _is_empty_checkpoint_error(e)
+        or _is_path_error(e)
         # delta-rs refuses the whole table if one column has a type it does not know
         or _is_unknown_type_error(e)
     )
+
+
+def _is_empty_checkpoint_error(e: Exception) -> bool:
+    """Whether a checkpoint is empty, missing or shorter than 8 bytes. These errors do not name Parquet."""
+    msg = str(e).lower()
+    return "invalid checkpoint" in msg or "less than footer" in msg
+
+
+def _is_path_error(e: Exception) -> bool:
+    """Whether delta-rs does not accept the table's path, such as one with a line break."""
+    return "error parsing path" in str(e).lower()
 
 
 def _is_unknown_type_error(e: Exception) -> bool:
@@ -851,9 +864,10 @@ class DeltaReader:
         total_rows = None
         try:
             actions = self._add_actions(snapshot)
-            sizes = [s for s in actions.get("size_bytes", []) if s]
-            total_bytes = sum(sizes) or None
-            avg_bytes = round(total_bytes / len(sizes)) if sizes and total_bytes else None
+            sizes = actions.get("size_bytes", [])
+            if sizes and None not in sizes:  # 0 bytes is a known size
+                total_bytes = sum(sizes)
+                avg_bytes = round(total_bytes / len(sizes))
             total_rows = _total_rows(actions)
         except Exception as e:
             log.warning("Could not read add actions: %s", e)
@@ -942,6 +956,10 @@ class DeltaReader:
     def _no_files(self, reason: Exception) -> dict:
         if _is_unknown_type_error(reason):
             error = "A column has a type LakeScope does not know — file stats unavailable for this table"
+        elif _is_path_error(reason):
+            error = "The table's path has an unusual character — file stats unavailable for this table"
+        elif _is_empty_checkpoint_error(reason):
+            error = "The checkpoint is empty or damaged — file stats unavailable for this table"
         else:
             error = "Checkpoint parquet too large — file stats unavailable for this table"
         log.warning("get_files: file stats unavailable: %s", reason)
