@@ -28,7 +28,7 @@ The panels of a page share one loaded copy of the table, so they show the same v
 - **After 5 minutes** without use, the copy is removed from memory.
 - **Errors** are not kept: the next page view tries again. If S3 does not answer, the loaded copy stays in memory but is not shown until LakeScope could check for new commits.
 
-A loaded table takes memory for each of its data files: about 150 MB for 100,000 files in one measurement, with statistics for 10 columns. For very large tables, lower `MAX_CACHED_TABLES`. With `0`, every panel loads the table for itself, which needs more requests, and more memory while a page loads. The [search for the metadata](health.md#large-tables) of a table whose checkpoint cannot be read is shared even then, but nothing is kept after it.
+A loaded table takes memory for each of its data files: about 150 MB for 100,000 files in one measurement, with statistics for 10 columns. For very large tables, lower `MAX_CACHED_TABLES`. With `0`, every panel loads the table for itself, which needs more requests, and more memory while a page loads. The [search for the metadata](health.md#large-tables) of a table whose checkpoint cannot be read is shared even then, but nothing is kept after it, so one that was stopped begins again.
 
 ### Slow tables
 
