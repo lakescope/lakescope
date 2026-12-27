@@ -55,6 +55,11 @@ class Once(Generic[T]):
         finally:
             del self, result  # an error refers to this frame, which must not refer to the error
 
+    def value(self) -> Optional[T]:
+        """The value if it is worked out already, without waiting for it."""
+        result = self._result
+        return result.result() if result is not None and result.done() and result.exception() is None else None
+
     def failed(self, is_failure: Callable[[T], bool]) -> bool:
         """Whether working it out ended with an error, or with a value that counts as one."""
         result = self._result
@@ -135,7 +140,7 @@ class SnapshotStore:
         self._loading: dict[str, Future] = {}
         self._timer: Optional[threading.Timer] = None
         # What is known of the logs of tables, by path. Only as long as a snapshot uses it, held here or by a request,
-        # so max_tables does not limit it
+        # or requests for the table wait for their turn, so max_tables does not limit it
         self.logs: WeakValueDictionary[str, Any] = WeakValueDictionary()
 
     def get(self, key: str, load: Callable[[Optional[Any]], T]) -> T:

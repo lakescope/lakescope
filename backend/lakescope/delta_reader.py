@@ -483,6 +483,11 @@ class LogSnapshot:
         return self._newest.get()[2]
 
     @property
+    def log_if_used(self) -> Optional[SharedLog]:
+        newest = self._newest.value()
+        return newest[2] if newest is not None else None
+
+    @property
     def metadata(self) -> dict:
         """The table's metadata at this version. Raises MetadataUnknown if it cannot be determined."""
         if self._unknown is not None:
@@ -608,6 +613,8 @@ class DeltaReader:
         self._store = store if store is not None and store.max_tables > 0 else None
         # Also shared if the store is turned off, so that the requests of a page view do not search the log each
         self._logs = WeakValueDictionary() if store is None else store.logs
+        # What the last read has used, for a caller who wants to keep it for other readers
+        self.used_log: Optional[SharedLog] = None
         self._pinned: Optional[TableSnapshot | LogSnapshot] = None
         if self.is_local:
             self.bucket = ""
@@ -655,6 +662,9 @@ class DeltaReader:
             if not (intact and is_s3_unreachable(e)):
                 self._discard(snapshot)
             raise
+        finally:
+            if isinstance(snapshot, LogSnapshot):
+                self.used_log = snapshot.log_if_used
 
     @contextmanager
     def one_version(self) -> Iterator[int]:

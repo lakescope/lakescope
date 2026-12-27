@@ -216,6 +216,26 @@ def test_many_views_of_one_slow_table_do_not_block_others(server, storage, tmp_p
     assert [v for v in versions if v < HELD_BELOW] == list(range(HELD_BELOW))  # each was read once
 
 
+@pytest.mark.parametrize("kept_tables", [0, 1])
+def test_views_that_wait_for_their_turn_do_not_search_again(
+        server, storage, tmp_path, monkeypatch, no_collector, kept_tables):
+    """Even if the store does not keep the table, because it keeps none or others were used since."""
+    monkeypatch.setattr(main, "SNAPSHOTS", SnapshotStore(kept_tables))
+    monkeypatch.setattr(main, "MAX_SAME_REQUESTS", 1)
+    table = make_table(tmp_path / "slow")
+    views = [server.ask("/api/schema", table) for _ in range(3)]
+    until(lambda: server.open == len(views) and storage.held, "all views wait")
+    write_commits(tmp_path / "healthy", 0, 3)
+    server.get("/api/info", tmp_path / "healthy")  # takes the place of the slow table in the store
+
+    storage.release()
+    assert [columns(view) for view in views] == [["id"]] * 3
+    versions = storage.versions("slow")
+    assert [v for v in versions if v < HELD_BELOW] == list(range(HELD_BELOW))
+    if kept_tables == 0:
+        until(lambda: not main.SNAPSHOTS.logs, "nothing is kept")
+
+
 def test_several_slow_tables_do_not_block_others(server, storage, tmp_path):
     tables = [make_table(tmp_path / f"slow{i}") for i in range(5)]
     views = [server.ask(f"/api/{endpoint}", table) for table in tables for _ in range(3) for endpoint in WAITING]
