@@ -24,7 +24,7 @@ Environment variables and the limits on what LakeScope reads and answers.
 The panels of a page share one loaded copy of the table, so they show the same version and S3 is read once. LakeScope keeps the most recently used tables in memory:
 
 - **For 5 seconds**, requests get the loaded copy as it is. Pressing refresh within that time can show the same data again, without a commit that was just added.
-- **After that**, the next request looks for new commits and reads only those. The whole table is loaded again if it was replaced, if the AWS credentials changed, or if the new commits cannot be added. A table whose checkpoint cannot be read is always loaded again, but commits that were already read from its log are only compared with a new listing of it. If one has changed, the log is read again.
+- **After that**, the next request looks for new commits and reads only those. The whole table is loaded again if it was replaced, if the AWS credentials changed, or if the new commits cannot be added. A table whose checkpoint cannot be read is always loaded again, but commits that were already read from its log are only compared with a new listing of it. If one has changed, the log is read again. The same happens if the listing reaches its limit of 100,000 files before it has found them all, because nothing else would show that they are unchanged.
 - **After 5 minutes** without use, the copy is removed from memory.
 - **Errors** are not kept: the next page view tries again. If S3 does not answer, the loaded copy stays in memory but is not shown until LakeScope could check for new commits.
 

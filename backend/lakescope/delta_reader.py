@@ -34,6 +34,8 @@ MAX_HEALTH_COMMITS = 1000               # newest commits searched for vacuum/opt
 MAX_METADATA_COMMITS = 10_000           # newest commits searched for the metadata if only the JSON log can be read
 MAX_METADATA_SECONDS = 60               # the same as a time. The UI gives up after 120 seconds
 MAX_LOG_OBJECTS = 20_000                # objects listed under _delta_log/
+MAX_COMPARED_OBJECTS = 100_000          # the same, to see if commits that were read have changed. One request lists
+                                        # 1,000 objects, which costs less than to read their commits again
 MAX_LOG_FILE_BYTES = 64 * 1024 * 1024   # how much of one JSON commit file is read
 MAX_POINTER_BYTES = 1024 * 1024         # size of _last_checkpoint, normally well under 1 KB
 
@@ -461,13 +463,11 @@ class LogSnapshot:
         self._reader = reader
         # Taken now, because it is only kept as long as a snapshot uses it, and this one may replace the last of them
         known = reader._logs.get(reader.path)
-        self._newest = Once(lambda: self._find_newest(known))
+        s3 = self.s3
+        # Must not refer to this snapshot, which may be dropped before anyone asks for the version
+        self._newest = Once(lambda: reader._find_newest(s3, known))
         self._metadata: Optional[dict] = None
         self._unknown: Optional[str] = None  # why there is no metadata. Not as an error, which would refer to this
-
-    def _find_newest(self, known: Optional[SharedLog]) -> tuple[int, bool, SharedLog]:
-        version, is_newest = self._reader._current_version_from_s3(self.s3)
-        return version, is_newest, self._reader._shared_log(self.s3, version, known)
 
     @property
     def version(self) -> int:
@@ -1021,12 +1021,15 @@ class DeltaReader:
         """List _delta_log/*.json version numbers at or after from_version."""
         return sorted(self._list_commits(s3, from_version, max_results))
 
-    def _list_commits(self, s3, from_version: int, max_results: int) -> dict[int, Optional[str]]:
+    def _list_commits(self, s3, from_version: int, max_results: int,
+                      max_objects: Optional[int] = None) -> dict[int, Optional[str]]:
         """The versions in the log at or after from_version, each with a tag that changes if its file is replaced."""
-        return self._list_log(s3, from_version, max_results)[0]
+        return self._list_log(s3, from_version, max_results, max_objects)[0]
 
-    def _list_log(self, s3, from_version: int, max_results: int) -> tuple[dict[int, Optional[str]], bool]:
+    def _list_log(self, s3, from_version: int, max_results: int,
+                  max_objects: Optional[int] = None) -> tuple[dict[int, Optional[str]], bool]:
         """Like _list_commits, and whether the listing reached the end of the log."""
+        max_objects = max_objects or MAX_LOG_OBJECTS
         # StartAfter is exclusive. Without the .json suffix this sorts before from_version's own file
         start_after = f"{self._log_prefix}{from_version:020d}"
         commits: dict[int, Optional[str]] = {}
@@ -1035,7 +1038,7 @@ class DeltaReader:
             Bucket=self.bucket,
             Prefix=self._log_prefix,
             StartAfter=start_after,
-            PaginationConfig={"MaxItems": MAX_LOG_OBJECTS},
+            PaginationConfig={"MaxItems": max_objects},
         ):
             for obj in page.get("Contents", []):
                 listed += 1
@@ -1047,7 +1050,7 @@ class DeltaReader:
                     commits[version] = obj.get("ETag")
                     if len(commits) >= max_results:
                         return commits, False
-        return commits, listed < MAX_LOG_OBJECTS
+        return commits, listed < max_objects
 
     def _current_version_from_s3(self, s3) -> tuple[int, bool]:
         """The newest version in the log, and whether that is certain. Starts at the last checkpoint, to list fewer files."""
@@ -1058,6 +1061,11 @@ class DeltaReader:
         if checkpoint is not None:
             return checkpoint, complete
         raise RuntimeError("Cannot determine table version: no .json files in _delta_log/")
+
+    def _find_newest(self, s3, known: Optional[SharedLog]) -> tuple[int, bool, SharedLog]:
+        """For a LogSnapshot: its version, whether that is certain to be the newest one, and what is known of the log."""
+        version, is_newest = self._current_version_from_s3(s3)
+        return version, is_newest, self._shared_log(s3, version, known)
 
     def _shared_log(self, s3, version: int, known: Optional[SharedLog]) -> SharedLog:
         """What is known of the log from other snapshots of the same table, or a new one if that does not fit."""
@@ -1085,7 +1093,7 @@ class DeltaReader:
             return True
         first, last = min(before), max(before)
         # If the listing reaches its limit, tags are missing, and the search starts again
-        current = self._list_commits(s3, first, last - first + 1)
+        current = self._list_commits(s3, first, last - first + 1, MAX_COMPARED_OBJECTS)
 
         def is_same(version: int) -> bool:
             return known.tags[version] is not None and known.tags[version] == current.get(version)

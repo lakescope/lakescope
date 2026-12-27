@@ -54,6 +54,14 @@ def make_table(folder, last: int = LAST):
     return folder
 
 
+def add_checksums(folder) -> int:
+    """Add a .crc file to each commit, as Spark does. Returns how many files the log has then."""
+    log = folder / "_delta_log"
+    for commit in list(log.glob("*.json")):
+        commit.with_suffix(".crc").write_text("{}")
+    return len(list(log.iterdir()))
+
+
 def add_commit(folder, version: int, *actions: dict) -> None:
     write_commits(folder, version, version)
     with open(folder / "_delta_log" / f"{version:020d}.json", "a") as f:
@@ -234,6 +242,25 @@ def test_views_that_wait_for_their_turn_do_not_search_again(
     assert [v for v in versions if v < HELD_BELOW] == list(range(HELD_BELOW))
     if kept_tables == 0:
         until(lambda: not main.SNAPSHOTS.logs, "nothing is kept")
+
+
+@pytest.mark.parametrize("kept_tables", [0, 4])
+def test_views_share_the_search_of_a_log_with_very_many_files(server, storage, tmp_path, monkeypatch, kept_tables):
+    """The log holds more files than are listed to find the newest version, which begins at the last checkpoint."""
+    monkeypatch.setattr(main, "SNAPSHOTS", SnapshotStore(kept_tables))
+    monkeypatch.setattr(main, "MAX_SAME_REQUESTS", 1)
+    monkeypatch.setattr(snapshots, "REUSE_SECONDS", 0)
+    monkeypatch.setattr(delta_reader, "MAX_LOG_OBJECTS", 300)
+    table = make_table(tmp_path / "slow")
+    assert add_checksums(table) > 300
+    views = [server.ask("/api/schema", table) for _ in range(3)]
+    until(lambda: server.open == len(views) and storage.held, "all views wait")
+
+    storage.release()
+    assert [columns(view) for view in views] == [["id"]] * 3
+    if kept_tables:
+        assert columns(server.ask("/api/schema", table)) == ["id"]  # a later view
+    assert [v for v in storage.versions("slow") if v < HELD_BELOW] == list(range(HELD_BELOW))
 
 
 def test_several_slow_tables_do_not_block_others(server, storage, tmp_path):
@@ -419,6 +446,15 @@ def test_a_commit_rewritten_after_a_finished_search(server, storage, rewritten, 
     check_new_metadata(server, table, version)
 
 
+def test_a_listing_that_is_cut_short_does_not_show_that_nothing_changed(server, storage, rewritten, monkeypatch):
+    monkeypatch.setattr(delta_reader, "MAX_COMPARED_OBJECTS", 50, raising=False)  # up to commit 49
+    table, rewrite = rewritten
+    storage.release()
+    assert [field["name"] for field in server.get("/api/schema", table)] == ["id"]
+    rewrite(100)
+    check_new_metadata(server, table, 100)
+
+
 def test_a_commit_rewritten_after_a_stopped_search(server, storage, rewritten):
     table, rewrite = rewritten
     view = server.ask("/api/schema", table)
@@ -600,6 +636,17 @@ def test_what_is_known_of_a_log_is_freed(server, storage, tmp_path, monkeypatch,
         assert statuses[1] == {"found": 200, "unreachable": 504, "unreachable at once": 504}.get(end, 500)
     assert max(seen) == 1
     until(lambda: server.open == 0 and len(store.logs) == 0, "nothing is kept")
+
+
+def test_a_request_that_does_not_need_the_log_keeps_nothing(server, storage, tmp_path, monkeypatch, no_collector):
+    monkeypatch.setattr(main, "SNAPSHOTS", SnapshotStore(0))
+    table = make_table(tmp_path / "slow")
+    view = server.ask("/api/schema", table)
+    until(lambda: storage.held, "the search has begun")
+    assert server.get("/api/files", table)["error"]
+    storage.release()
+    assert columns(view) == ["id"]
+    until(lambda: server.open == 0 and not main.SNAPSHOTS.logs, "nothing is kept")
 
 
 # --- Stopping a search ---------------------------------------------------------------------------
