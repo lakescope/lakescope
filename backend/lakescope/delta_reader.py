@@ -23,7 +23,7 @@ from deltalake import DeltaTable
 from lakescope import findings, logs
 from lakescope.findings import MB
 from lakescope.local_paths import LocalLogClient, file_tag, is_local
-from lakescope.searches import RequestGone, SharedSearch, check_wanted
+from lakescope.searches import RequestGone, SharedSearch, check_wanted, free_slot
 from lakescope.snapshots import Once, SharedList, SnapshotStore
 
 log = logging.getLogger("delta_reader")
@@ -39,7 +39,6 @@ MAX_POINTER_BYTES = 1024 * 1024         # size of _last_checkpoint, normally wel
 
 HISTORY_READS = 32                      # commits read at the same time for one table
 MAX_LOG_READS = 384                     # the same for all tables together, which take turns beyond it
-MAX_TABLE_LOADS = 10                    # tables loaded or updated by delta-rs at the same time
 LOG_CHUNK_BYTES = 1024 * 1024           # how much of a commit file to read at once when looking for commitInfo
 MAX_LISTED_FILES = 500                  # data files that the files API describes one by one
 
@@ -81,9 +80,6 @@ _logs_lock = threading.Lock()  # for replacing one SharedLog by another
 # Reads the commits of all tables, in order, so that no table waits for all commits of another one. What runs in it
 # must not wait for something else that runs in it
 _log_reads = ThreadPoolExecutor(MAX_LOG_READS, thread_name_prefix="log-reads")
-
-# Held while delta-rs loads or updates a table, which takes the most memory. Not held while the JSON log is read
-_table_loads = threading.BoundedSemaphore(MAX_TABLE_LOADS)
 
 
 def is_s3_unreachable(e: BaseException) -> bool:
@@ -647,6 +643,8 @@ class DeltaReader:
             snapshot = self._pinned
         else:
             snapshot = self._load_snapshot() if self._store is None else self._store.get(self.path, self._refresh)
+        if isinstance(snapshot, LogSnapshot):
+            free_slot()  # reading the log can take long, but needs little memory and no threads of its own
         try:
             yield snapshot
         except (MetadataUnknown, RequestGone):
@@ -687,9 +685,8 @@ class DeltaReader:
         """Load the whole table, from its JSON log if delta-rs cannot read it."""
         log.info("Loading table")
         try:
-            with _table_loads:
-                tags, table = self._load()
-                return self._snapshot(table, tags.get(table.version()))
+            tags, table = self._load()
+            return self._snapshot(table, tags.get(table.version()))
         except Exception as e:
             if not _is_checkpoint_error(e):
                 raise
@@ -717,11 +714,10 @@ class DeltaReader:
             return previous
         table = previous.table
         try:
-            with _table_loads:
-                table.update_incremental()
-                if table.version() < latest:
-                    return None
-                return self._snapshot(table, tags.get(table.version()), previous)
+            table.update_incremental()
+            if table.version() < latest:
+                return None
+            return self._snapshot(table, tags.get(table.version()), previous)
         except BaseException as e:
             if not is_failure(e):
                 raise

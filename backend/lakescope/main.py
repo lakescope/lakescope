@@ -64,6 +64,8 @@ BROWSE_CHECKS = 16          # folders checked at the same time
 # Limits on the threads that requests about tables hold, as some of them wait long for a slow table. Browsing and
 # the files of the UI use other threads, and /health none
 MAX_SAME_REQUESTS = 4       # for one endpoint and table. More wait for their turn, without a thread
+MAX_WHOLE_TABLES = 40       # for tables that delta-rs loads, which takes memory and more threads. Each request has
+                            # one of these slots at first, and gives it up if the table is read from its JSON log
 MAX_TABLE_THREADS = 400     # for all tables together
 
 T = TypeVar("T")
@@ -119,23 +121,25 @@ TablePath = Annotated[str, Query(max_length=2048)]
 
 # Limiters belong to one event loop. Those for one endpoint and table are kept while a request uses them
 _same_requests: anyio.lowlevel.RunVar[WeakValueDictionary] = anyio.lowlevel.RunVar("same_requests")
-_table_threads: anyio.lowlevel.RunVar[anyio.CapacityLimiter] = anyio.lowlevel.RunVar("table_threads")
+_all_requests: anyio.lowlevel.RunVar[tuple[anyio.CapacityLimiter, anyio.CapacityLimiter]] = (
+    anyio.lowlevel.RunVar("all_requests"))
 
 
-def _limiters(endpoint: str, path: str) -> tuple[anyio.CapacityLimiter, anyio.CapacityLimiter]:
-    """The limiter for one endpoint and table, and the one for all of them."""
+def _limiters(endpoint: str, path: str) -> tuple[anyio.CapacityLimiter, ...]:
+    """The limiters for one endpoint and table, for whole tables, and for all requests about tables."""
     try:
-        same_requests, table_threads = _same_requests.get(), _table_threads.get()
+        same_requests, all_requests = _same_requests.get(), _all_requests.get()
     except LookupError:
-        same_requests, table_threads = WeakValueDictionary(), anyio.CapacityLimiter(MAX_TABLE_THREADS)
+        same_requests = WeakValueDictionary()
+        all_requests = anyio.CapacityLimiter(MAX_WHOLE_TABLES), anyio.CapacityLimiter(MAX_TABLE_THREADS)
         _same_requests.set(same_requests)
-        _table_threads.set(table_threads)
+        _all_requests.set(all_requests)
     # Not checked yet, but only compared. A wrong path just gets a limiter of its own
     key = endpoint, (path or DEFAULT_TABLE_PATH).rstrip("/")
     limiter = same_requests.get(key)
     if limiter is None:
         limiter = same_requests[key] = anyio.CapacityLimiter(MAX_SAME_REQUESTS)
-    return limiter, table_threads
+    return limiter, *all_requests
 
 
 async def _respond_about_table(request: Request, action: str, path: str, read: Callable[[DeltaReader], Any]) -> Any:
@@ -145,10 +149,10 @@ async def _respond_about_table(request: Request, action: str, path: str, read: C
         while (await request.receive())["type"] != "http.disconnect":
             pass
 
-    same_requests, table_threads = _limiters(request.url.path, path)
+    limiters = _limiters(request.url.path, path)
     try:
         return await run_while_wanted(
-            lambda: _respond(action, lambda: read(make_reader(path))), disconnected, same_requests, table_threads)
+            lambda: _respond(action, lambda: read(make_reader(path))), disconnected, *limiters)
     except RequestGone:  # before it was its turn
         raise HTTPException(status_code=499)
 

@@ -506,19 +506,21 @@ def test_histories_share_a_bounded_number_of_reads(server, tmp_path, monkeypatch
 
 
 def test_a_bounded_number_of_tables_is_loaded_at_the_same_time(server, tmp_path, monkeypatch):
-    monkeypatch.setattr(delta_reader, "_table_loads", threading.BoundedSemaphore(2), raising=False)
+    """More requests wait without a thread."""
+    monkeypatch.setattr(main, "MAX_WHOLE_TABLES", 2, raising=False)
     gate = Gate(monkeypatch, "_load")
     views = [server.ask("/api/info", table) for table in healthy_tables(tmp_path, 5, 3)]
     until(lambda: server.open == len(views) and gate.running >= 2, "tables are loaded")
     time.sleep(0.3)  # more would begin now
+    assert sum(thread.name.startswith("AnyIO") for thread in threading.enumerate()) == 2
     assert server.get("/health") == {"status": "ok"}
     gate.open.set()
     assert [answer(view)["version"] for view in views] == [2] * 5
     assert gate.most == 2
 
 
-def test_a_search_does_not_count_as_a_load(server, storage, tmp_path, monkeypatch):
-    monkeypatch.setattr(delta_reader, "_table_loads", threading.BoundedSemaphore(1), raising=False)
+def test_a_search_does_not_count_as_a_whole_table(server, storage, tmp_path, monkeypatch):
+    monkeypatch.setattr(main, "MAX_WHOLE_TABLES", 1, raising=False)
     slow = [server.ask("/api/info", make_table(tmp_path / f"slow{i}")) for i in range(2)]
     until(lambda: len({table for table, version in storage.reads if version < HELD_BELOW}) == 2, "both are searched")
     [healthy] = healthy_tables(tmp_path, 1, 3)

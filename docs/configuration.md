@@ -36,8 +36,8 @@ A table that takes long to read does not keep others waiting:
 
 - **`/health`** always answers, and browsing does not depend on tables.
 - **For one table**, up to 4 requests to the same endpoint run at a time. More wait for their turn.
-- **For all tables together**, up to 400 requests run at a time, so at least 20 slow tables with any number of page views do not affect others. Beyond that, requests for tables wait until another one is done.
-- **Loading**: up to 10 tables are loaded or updated at a time, because this takes the most memory. The search below is not part of it.
+- **For all tables whose checkpoint can be read**, up to 40 requests run at a time, because loading a table takes memory. More wait until one is done.
+- **For tables read from the JSON log**, that limit applies only until it is known that the checkpoint cannot be read. After that, up to 400 requests for all tables together run at a time, so at least 20 such tables with any number of page views do not keep others waiting for long.
 - **Commits** are read up to 384 at a time for all tables together, 32 per table. This includes the searches for metadata, and the history and health check of tables whose checkpoint can be read. For other tables, these two read one commit at a time and do not count.
 - **Searches for metadata** take turns if there are more than 12. Many searches at once also slow each other down, so that a long one can reach its [limit of 60 seconds](health.md#large-tables): in one measurement with 10,000 commits per table, 8 searches were finished in time and 16 were not.
 

@@ -4,19 +4,22 @@ Nothing here knows what is searched: DeltaReader passes that in. A request runs 
 Python cannot stop from outside. Its work therefore has to ask now and then whether it is still wanted.
 """
 import threading
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from concurrent.futures import FIRST_COMPLETED, Future, wait
-from contextlib import nullcontext
+from contextlib import asynccontextmanager, nullcontext
 from contextvars import ContextVar
 from typing import Any, Generic, Optional, TypeVar
 
 import anyio
+import anyio.from_thread
 import anyio.to_thread
 
 T = TypeVar("T")
 
 # Done when nobody waits for the answer of the request that this thread works on. None outside of a request
 _gone: ContextVar[Optional[Future]] = ContextVar("gone", default=None)
+# Gives up the slot of this request, if it has one
+_free_slot: ContextVar[Callable[[], None]] = ContextVar("free_slot", default=lambda: None)
 
 
 class RequestGone(Exception):
@@ -30,20 +33,49 @@ def check_wanted() -> None:
         raise RequestGone
 
 
+def free_slot() -> None:
+    """Let another request have the slot of the current one, which goes on without it."""
+    _free_slot.get()()
+
+
+@asynccontextmanager
+async def _slot(slots: Optional[anyio.CapacityLimiter]) -> AsyncIterator[Callable[[], None]]:
+    """Wait for a slot. Gives a function that frees it early, for the thread of the request."""
+    if slots is None:
+        yield lambda: None
+        return
+    holder = object()
+    is_held = True
+
+    def free() -> None:
+        nonlocal is_held
+        if is_held:
+            is_held = False
+            slots.release_on_behalf_of(holder)
+
+    await slots.acquire_on_behalf_of(holder)
+    try:
+        yield lambda: anyio.from_thread.run_sync(free)  # limiters may only be used in the event loop
+    finally:
+        free()
+
+
 async def run_while_wanted(
     work: Callable[[], T], gone: Callable[[], Awaitable[Any]] = anyio.sleep_forever,
-    turn: Any = None, limiter: Optional[anyio.CapacityLimiter] = None,
+    turn: Any = None, slots: Optional[anyio.CapacityLimiter] = None, limiter: Optional[anyio.CapacityLimiter] = None,
 ) -> T:
     """Run blocking work in a thread. When gone returns, or the caller is cancelled, the work is told to stop.
 
-    turn is a limiter to wait for before a thread is used, and limiter the one for the thread itself.
+    turn and slots are limiters to wait for before a thread is used, and limiter is the one for the thread itself.
+    The work can call free_slot when it no longer needs its place in slots.
     Raises RequestGone if the work was not done because of gone.
     """
     is_gone: Future = Future()
     outcome: Future = Future()  # not raised inside the task group, which would wrap the error
 
-    def run() -> None:
+    def run(free: Callable[[], None]) -> None:
         _gone.set(is_gone)  # only for this call: every call has its own context
+        _free_slot.set(free)
         try:
             outcome.set_result(work())
         except BaseException as e:
@@ -58,8 +90,9 @@ async def run_while_wanted(
             tasks.cancel_scope.cancel()
 
         tasks.start_soon(watch)
-        async with turn or nullcontext():
-            await anyio.to_thread.run_sync(run, limiter=limiter)  # returns when the thread is done, even if cancelled
+        async with turn or nullcontext(), _slot(slots) as free:
+            # Returns when the thread is done, even if cancelled
+            await anyio.to_thread.run_sync(run, free, limiter=limiter)
         tasks.cancel_scope.cancel()
     try:
         if not outcome.done():
