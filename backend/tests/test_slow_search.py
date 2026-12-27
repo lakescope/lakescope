@@ -309,8 +309,8 @@ def compared(monkeypatch):
     event = threading.Event()
     original = DeltaReader._list_commits
 
-    def list_commits(self, s3, from_version, max_results):
-        commits = original(self, s3, from_version, max_results)
+    def list_commits(self, s3, from_version, *args):
+        commits = original(self, s3, from_version, *args)
         if from_version < LAST:
             event.set()
         return commits
