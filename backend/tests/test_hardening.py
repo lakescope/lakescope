@@ -156,7 +156,7 @@ def test_oversized_commit_older_than_the_metadata_is_harmless(monkeypatch):
     def read(s3, version):
         if version == 1:
             raise CommitTooLarge(version)
-        return [{"metaData": {"id": version}}]
+        return [{"metaData": {"id": version}}], None
 
     monkeypatch.setattr(reader, "_get_checkpoint_version", lambda s3: None)
     monkeypatch.setattr(reader, "_list_log", lambda *a, **k: ({0: None, 1: None, 2: None}, True))

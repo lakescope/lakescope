@@ -61,9 +61,12 @@ async def run_while_wanted(
         async with turn or nullcontext():
             await anyio.to_thread.run_sync(run, limiter=limiter)  # returns when the thread is done, even if cancelled
         tasks.cancel_scope.cancel()
-    if not outcome.done():
-        raise RequestGone
-    return outcome.result()
+    try:
+        if not outcome.done():
+            raise RequestGone
+        return outcome.result()
+    finally:
+        del outcome  # see SharedSearch.result
 
 
 class SharedSearch(Generic[T]):
@@ -98,11 +101,16 @@ class SharedSearch(Generic[T]):
 
     def result(self) -> T:
         """The result or error, once there is one. Raises RequestGone if the current request ends before that."""
-        gone = _gone.get()
-        wait([self._result] if gone is None else [self._result, gone], return_when=FIRST_COMPLETED)
-        if not self._result.done():
-            raise RequestGone
-        return self._result.result()
+        gone, result = _gone.get(), self._result
+        wait([result] if gone is None else [result, gone], return_when=FIRST_COMPLETED)
+        try:
+            if not result.done():
+                raise RequestGone
+            return result.result()
+        finally:
+            # An error refers to the frames it went through. If one of them refers to the error, all that they
+            # use is only freed when the garbage collector runs
+            del self, result
 
     def _is_wanted(self) -> bool:
         with self._lock:
@@ -113,6 +121,7 @@ class SharedSearch(Generic[T]):
         try:
             result = self._search(self._is_wanted)
         except BaseException as e:  # passed on to the requests, which handle it
+            e.__traceback__ = e.__context__ = None  # their frames hold on to the search, see result
             self._result.set_exception(e)
         else:
             if not self._abandoned:

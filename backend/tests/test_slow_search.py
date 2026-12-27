@@ -1,7 +1,9 @@
 """Searches of a long log for the metadata: shared by requests, stopped with the last one, not in the way of others."""
 import asyncio
+import gc
 import http.client
 import json
+import logging
 import shutil
 import subprocess
 import sys
@@ -13,15 +15,18 @@ from urllib.parse import urlencode
 
 import pytest
 import uvicorn
+from botocore.exceptions import EndpointConnectionError
 from conftest import BUCKET, write_commits
 from werkzeug.serving import WSGIRequestHandler
 
 from lakescope import delta_reader, main, snapshots
-from lakescope.delta_reader import HISTORY_READS, DeltaReader
+from lakescope.delta_reader import HISTORY_READS, CommitTooLarge, DeltaReader
 from lakescope.sample_data.tables import upload
+from lakescope.snapshots import SnapshotStore
 
 LAST = 199          # the newest version of the slow tables. Their metadata is in commit 0
 HELD_BELOW = 150    # commits before this one are only read when the test says so
+FIRST_HELD = HELD_BELOW - (LAST + 1 - 2 * HISTORY_READS)  # commits held back in the second group of a search
 WAITING = ("info", "schema", "health")  # the endpoints that need the metadata
 
 
@@ -78,6 +83,12 @@ class Storage:
         with self._changed:
             self._allowed += reads
             self._changed.notify_all()
+
+    def finish_group(self, held: int) -> None:
+        """Let a search read the commits it has begun, of which so many are held back, and hold back the next ones."""
+        until(lambda: self.held == held, "the commits are being read")
+        self.release(held)
+        until(lambda: self.held == HISTORY_READS, "the search has gone on")
 
     def versions(self, table: str) -> list[int]:
         return sorted(version for (path, version), n in self.reads.items() for _ in range(n) if path.endswith(table))
@@ -140,7 +151,7 @@ class Server:
         """Send a request, without waiting for the answer. Closing the connection is what a closed page does."""
         port = self._server.servers[0].sockets[0].getsockname()[1]
         connection = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
-        path = {} if table is None else {"path": table.resolve().as_posix()}
+        path = {} if table is None else {"path": table if isinstance(table, str) else table.resolve().as_posix()}
         connection.request("GET", f"{endpoint}?{urlencode(path | params)}")
         return connection
 
@@ -231,7 +242,7 @@ def test_beyond_the_limit_of_threads_health_still_answers(server, storage, tmp_p
 
 def test_searches_take_turns_when_there_are_too_many_reads(server, storage, tmp_path, monkeypatch):
     with ThreadPoolExecutor(HISTORY_READS) as pool:
-        monkeypatch.setattr(delta_reader, "_search_reads", pool)
+        monkeypatch.setattr(delta_reader, "_log_reads", pool)
         slow = server.ask("/api/schema", make_table(tmp_path / "slow", 131))  # all of its commits are held back
         until(lambda: storage.held == HISTORY_READS, "the slow table uses all reads")
         small = server.ask("/api/schema", make_table(tmp_path / "small", 7))
@@ -243,6 +254,22 @@ def test_searches_take_turns_when_there_are_too_many_reads(server, storage, tmp_
 
 
 # --- Sharing a search ----------------------------------------------------------------------------
+
+
+@pytest.fixture
+def compared(monkeypatch):
+    """Set when a view has listed older commits, to see if any has changed since the search read it."""
+    event = threading.Event()
+    original = DeltaReader._list_commits
+
+    def list_commits(self, s3, from_version, max_results):
+        commits = original(self, s3, from_version, max_results)
+        if from_version < LAST:
+            event.set()
+        return commits
+
+    monkeypatch.setattr(DeltaReader, "_list_commits", list_commits)
+    return event
 
 
 @pytest.fixture
@@ -276,9 +303,11 @@ def test_reloads_share_one_search(server, storage, tmp_path, reload, monkeypatch
     assert storage.versions("slow") == list(range(LAST + 1))
 
 
-def test_a_reload_reads_only_what_was_committed_since(server, storage, tmp_path, reload):
+def test_a_reload_reads_only_what_was_committed_since(server, storage, tmp_path, reload, compared):
     table = make_table(tmp_path / "slow")
     first, second = reload(table, lambda: write_commits(table, LAST + 1, LAST + 3))
+    until(compared.is_set, "the second view has looked at the log")
+    storage.finish_group(FIRST_HELD)
     until(lambda: (str(table.resolve()), LAST + 3) in storage.reads and server.open == 4, "the new commits are read")
     storage.release()
     assert [answer(view[0])["version"] for view in (first, second)] == [LAST, LAST + 3]
@@ -286,9 +315,11 @@ def test_a_reload_reads_only_what_was_committed_since(server, storage, tmp_path,
     assert storage.versions("slow") == list(range(LAST + 4))
 
 
-def test_a_reload_shows_newer_metadata_than_the_running_search(storage, tmp_path, reload):
+def test_a_reload_shows_newer_metadata_than_the_running_search(storage, tmp_path, reload, compared):
     table = make_table(tmp_path / "slow")
     first, second = reload(table, lambda: add_commit(table, LAST + 1, metadata_action("id", "new")))
+    until(compared.is_set, "the second view has looked at the log")
+    storage.finish_group(FIRST_HELD)
     # Without waiting for the search, which is still held back
     assert answer(second[0])["version"] == LAST + 1
     assert columns(second[1]) == ["id", "new"]
@@ -324,6 +355,229 @@ def test_other_credentials_do_not_share_the_log(s3, tmp_path, monkeypatch):
     assert first.log is same.log
     monkeypatch.setenv("AWS_SESSION_TOKEN", "of someone else")
     assert snapshot().log is not first.log
+
+
+# --- Commits that change ----------------------------------------------------------------------------
+
+
+@pytest.fixture(params=["s3", "local"])
+def rewritten(request, s3, storage, tmp_path, monkeypatch):
+    """A slow table, and a way to replace one of its commits by one with new metadata. The newest file stays."""
+    monkeypatch.setattr(snapshots, "REUSE_SECONDS", 0)
+    folder = make_table(tmp_path / "slow")
+    key = f"{tmp_path.name}/slow"
+    if request.param == "s3":
+        upload(s3, folder, BUCKET, key)
+
+    def rewrite(version: int) -> None:
+        body = "\n".join(json.dumps(a) for a in (
+            {"commitInfo": {"timestamp": version, "operation": "REWRITTEN"}}, metadata_action("id", "new")))
+        name = f"_delta_log/{version:020d}.json"
+        if request.param == "s3":
+            s3.put_object(Bucket=BUCKET, Key=f"{key}/{name}", Body=body)
+        else:
+            (folder / name).write_text(body)
+
+    return f"s3://{BUCKET}/{key}" if request.param == "s3" else folder.resolve().as_posix(), rewrite
+
+
+def check_new_metadata(server, table, version: int) -> None:
+    assert [field["name"] for field in server.get("/api/schema", table)] == ["id", "new"]
+    assert server.get("/api/info", table)["metadata_error"] is None
+    assert server.get("/api/health", table)["metadata_error"] is None
+    if version > LAST - 20:
+        assert server.get("/api/history", table, limit=20)[LAST - version]["operation"] == "REWRITTEN"
+
+
+@pytest.mark.parametrize("version", [LAST - 9, 100])
+def test_a_commit_rewritten_after_a_finished_search(server, storage, rewritten, version):
+    table, rewrite = rewritten
+    storage.release()
+    assert [field["name"] for field in server.get("/api/schema", table)] == ["id"]
+    assert server.get("/api/history", table, limit=20)[LAST - version if version > 180 else 0]["operation"] == "WRITE"
+    rewrite(version)
+    check_new_metadata(server, table, version)
+
+
+def test_a_commit_rewritten_after_a_stopped_search(server, storage, rewritten):
+    table, rewrite = rewritten
+    view = server.ask("/api/schema", table)
+    until(lambda: storage.held, "the search has begun")
+    view.close()
+    until(lambda: server.open == 0, "the view is gone")
+    storage.release()
+    until(no_search_runs, "the search has ended")
+    rewrite(LAST - 9)
+    check_new_metadata(server, table, LAST - 9)
+
+
+def test_a_commit_rewritten_after_a_running_search_has_read_it(server, storage, rewritten):
+    table, rewrite = rewritten
+    first = server.ask("/api/schema", table)
+    until(lambda: storage.held, "the search has begun")
+    rewrite(LAST - 9)
+    check_new_metadata(server, table, LAST - 9)  # without waiting for the first search
+    storage.release()
+    assert columns(first) == ["id"]  # as the table was when it was opened
+
+
+def test_a_commit_rewritten_before_a_running_search_reads_it(server, storage, rewritten):
+    """The search is still right then, so it goes on for both views."""
+    table, rewrite = rewritten
+    first = server.ask("/api/schema", table)
+    until(lambda: storage.held, "the search has begun")
+    rewrite(100)
+    second = server.ask("/api/schema", table)
+    until(lambda: server.open == 2, "both views wait")
+    storage.release()
+    assert columns(first) == columns(second) == ["id", "new"]
+    assert max(storage.reads.values()) == 1
+
+
+def test_a_commit_rewritten_while_it_is_read(server, storage, rewritten, monkeypatch, compared):
+    """The old one has arrived, but the search does not know it yet when the second view looks at the log."""
+    table, rewrite = rewritten
+    storage.release()
+    arrived, go_on = threading.Event(), threading.Event()
+    read = DeltaReader._read_log_json
+
+    def slow_read(self, s3, version):
+        commit = read(self, s3, version)
+        if version == 100 and not arrived.is_set():
+            arrived.set()
+            assert go_on.wait(30)
+        return commit
+
+    monkeypatch.setattr(DeltaReader, "_read_log_json", slow_read)
+    first = server.ask("/api/schema", table)
+    until(arrived.is_set, "the commit is being read")
+    rewrite(100)
+    second = server.ask("/api/schema", table)
+    until(compared.is_set, "the second view has looked at the log")
+    go_on.set()
+    assert columns(first) == ["id"]
+    assert columns(second) == ["id", "new"]
+
+
+# --- Limits ---------------------------------------------------------------------------------------
+
+
+class Gate:
+    """Counts the calls of a method that run at the same time, and holds them back until it is opened."""
+
+    def __init__(self, monkeypatch, name: str):
+        self.running = self.most = 0
+        self.open = threading.Event()
+        self._lock = threading.Lock()
+        original = getattr(DeltaReader, name)
+
+        def held(reader, *args):
+            with self._lock:
+                self.running += 1
+                self.most = max(self.most, self.running)
+            try:
+                assert self.open.wait(60)
+                return original(reader, *args)
+            finally:
+                with self._lock:
+                    self.running -= 1
+
+        monkeypatch.setattr(DeltaReader, name, held)
+
+
+def healthy_tables(tmp_path, count: int, commits: int) -> list:
+    tables = [tmp_path / f"healthy{i}" for i in range(count)]
+    for table in tables:
+        write_commits(table, 0, commits - 1)
+    return tables
+
+
+def test_histories_share_a_bounded_number_of_reads(server, tmp_path, monkeypatch):
+    with ThreadPoolExecutor(8) as pool:
+        monkeypatch.setattr(delta_reader, "_log_reads", pool, raising=False)
+        gate = Gate(monkeypatch, "_read_commit_info")
+        views = [server.ask(endpoint, table) for table in healthy_tables(tmp_path, 3, 40)
+                 for endpoint in ("/api/history", "/api/health")]
+        until(lambda: server.open == len(views) and gate.running >= 8, "the histories are read")
+        time.sleep(0.3)  # more would begin now
+        gate.open.set()
+        assert all(answer(view) for view in views)
+        assert gate.most == 8
+
+
+def test_a_bounded_number_of_tables_is_loaded_at_the_same_time(server, tmp_path, monkeypatch):
+    monkeypatch.setattr(delta_reader, "_table_loads", threading.BoundedSemaphore(2), raising=False)
+    gate = Gate(monkeypatch, "_load")
+    views = [server.ask("/api/info", table) for table in healthy_tables(tmp_path, 5, 3)]
+    until(lambda: server.open == len(views) and gate.running >= 2, "tables are loaded")
+    time.sleep(0.3)  # more would begin now
+    assert server.get("/health") == {"status": "ok"}
+    gate.open.set()
+    assert [answer(view)["version"] for view in views] == [2] * 5
+    assert gate.most == 2
+
+
+def test_a_search_does_not_count_as_a_load(server, storage, tmp_path, monkeypatch):
+    monkeypatch.setattr(delta_reader, "_table_loads", threading.BoundedSemaphore(1), raising=False)
+    slow = [server.ask("/api/info", make_table(tmp_path / f"slow{i}")) for i in range(2)]
+    until(lambda: len({table for table, version in storage.reads if version < HELD_BELOW}) == 2, "both are searched")
+    [healthy] = healthy_tables(tmp_path, 1, 3)
+    assert server.get("/api/info", healthy)["version"] == 2
+    storage.release()
+    assert all(answer(view) for view in slow)
+
+
+# --- Nothing is kept too long ----------------------------------------------------------------------
+
+
+@pytest.fixture
+def no_collector():
+    """Python frees only what nothing refers to. Log records are left out, as they refer to errors."""
+    gc.collect()
+    gc.disable()
+    logging.disable(logging.CRITICAL)
+    yield
+    logging.disable(logging.NOTSET)
+    gc.enable()
+
+
+@pytest.mark.parametrize("kept_tables", [0, 4])
+@pytest.mark.parametrize("end", ["found", "damaged", "too large", "unreachable", "unreachable at once", "limit", "left"])
+def test_what_is_known_of_a_log_is_freed(server, storage, tmp_path, monkeypatch, no_collector, kept_tables, end):
+    """At once if no tables are kept, and otherwise when the table was not used for a while."""
+    monkeypatch.setattr(snapshots, "IDLE_SECONDS", 1)
+    store = SnapshotStore(kept_tables, is_temporary=delta_reader.is_s3_unreachable)
+    monkeypatch.setattr(main, "SNAPSHOTS", store)
+    if end == "limit":
+        monkeypatch.setattr(delta_reader, "MAX_METADATA_COMMITS", 100)
+    table = make_table(tmp_path / "slow")
+    original = DeltaReader._read_log_json
+    seen = []
+
+    def read(self, s3, version):
+        seen.append(len(store.logs))
+        if version == LAST - 5 and end == "too large" or version == 100 and end == "damaged":
+            raise CommitTooLarge(version)
+        if version == 100 and end == "unreachable" or version > LAST - 5 and end == "unreachable at once":
+            raise EndpointConnectionError(endpoint_url="http://127.0.0.1")
+        return original(self, s3, version)
+
+    monkeypatch.setattr(DeltaReader, "_read_log_json", read)
+    if end != "left":
+        storage.release()
+    views = [server.ask(f"/api/{endpoint}", table) for endpoint in (*WAITING, "history")]
+    if end == "left":
+        until(lambda: storage.held, "the search has begun")
+        for view in views:
+            view.close()
+        until(lambda: server.left == len(views), "the server has noticed")
+        storage.release()
+    else:
+        statuses = [view.getresponse().status for view in views]
+        assert statuses[0] == (504 if end.startswith("unreachable") else 200)
+        assert statuses[1] == {"found": 200, "unreachable": 504, "unreachable at once": 504}.get(end, 500)
+    assert max(seen) == 1
+    until(lambda: server.open == 0 and len(store.logs) == 0, "nothing is kept")
 
 
 # --- Stopping a search ---------------------------------------------------------------------------
@@ -384,6 +638,28 @@ def test_new_commits_after_a_stopped_search(server, storage, tmp_path, monkeypat
     write_commits(table, LAST + 42, LAST + 90)
     assert [field["name"] for field in server.get("/api/schema", table)] == ["id", "new"]
     assert max(storage.reads.values()) == 1
+
+
+def test_the_history_of_a_healthy_table_stops_too(server, tmp_path, monkeypatch):
+    """Another view still gets all of it, without reading twice."""
+    monkeypatch.setattr(delta_reader, "MAX_HISTORY_COMMITS", 1000)
+    monkeypatch.setattr(delta_reader, "MAX_HEALTH_COMMITS", 1000)
+    [table] = healthy_tables(tmp_path, 1, 200)
+    reads = []
+    original = DeltaReader._read_commit_info
+    monkeypatch.setattr(DeltaReader, "_read_commit_info",
+                        lambda self, s3, version: reads.append(version) or original(self, s3, version))
+    gate = Gate(monkeypatch, "_read_commit_info")
+    views = [server.ask("/api/history", table), server.ask("/api/health", table)]
+    until(lambda: gate.running == HISTORY_READS and server.open == 2, "the first commits are being read")
+    for view in views:
+        view.close()
+    until(lambda: server.left == 2, "the server has noticed")
+    gate.open.set()
+    until(lambda: server.open == 0, "the requests have ended")
+    assert len(reads) == HISTORY_READS
+    assert [c["version"] for c in server.get("/api/history", table, limit=200)] == list(range(199, -1, -1))
+    assert sorted(reads) == list(range(200))
 
 
 def test_a_later_view_goes_on_after_the_time_limit(server, storage, tmp_path, monkeypatch):

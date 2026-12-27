@@ -49,7 +49,11 @@ class Once(Generic[T]):
                 except BaseException as e:  # panics in delta-rs are not an Exception
                     self._result.set_exception(e)
                 self._make = None  # it can hold on to much more than the value
-        return self._result.result()
+        result = self._result
+        try:
+            return result.result()
+        finally:
+            del self, result  # an error refers to this frame, which must not refer to the error
 
     def failed(self, is_failure: Callable[[T], bool]) -> bool:
         """Whether working it out ended with an error, or with a value that counts as one."""
@@ -69,10 +73,12 @@ class SharedList(Generic[T]):
         self._finished = False
         self._error: Optional[BaseException] = None
 
-    def first(self, count: int) -> list[T]:
+    def first(self, count: int, before_each: Callable[[], None] = lambda: None) -> list[T]:
+        """The first items. An error of before_each only ends this call, and is not kept for others."""
         count = min(count, self._limit)
         # One item at a time, so that a caller who needs few does not wait for one who needs many
         for _ in range(count):
+            before_each()
             if not self._read_next(count):
                 break
         with self._lock:

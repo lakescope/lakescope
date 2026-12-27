@@ -117,7 +117,8 @@ class LocalLogClient:
 
     def get_object(self, Bucket: str, Key: str) -> dict:
         body = open(Key, "rb")
-        return {"Body": body, "ContentLength": os.fstat(body.fileno()).st_size}
+        stat = os.fstat(body.fileno())
+        return {"Body": body, "ContentLength": stat.st_size, "ETag": _tag(stat)}
 
     def get_paginator(self, operation: str) -> "LocalLogClient":
         if operation != "list_objects_v2":
@@ -134,10 +135,13 @@ class LocalLogClient:
         ]}
 
 
+def _tag(stat: os.stat_result) -> str:
+    return f"{stat.st_ino}-{stat.st_mtime_ns}-{stat.st_size}"
+
+
 def file_tag(path: str) -> str | None:
     """A value that changes when the file is replaced, like the ETag of an S3 object."""
     try:
-        stat = os.stat(path)
+        return _tag(os.stat(path))
     except OSError:
         return None  # deleted since the folder was listed
-    return f"{stat.st_ino}-{stat.st_mtime_ns}-{stat.st_size}"

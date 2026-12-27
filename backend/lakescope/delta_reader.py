@@ -5,7 +5,7 @@ import re
 import threading
 import time
 from collections.abc import Callable, Iterator
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -38,7 +38,8 @@ MAX_LOG_FILE_BYTES = 64 * 1024 * 1024   # how much of one JSON commit file is re
 MAX_POINTER_BYTES = 1024 * 1024         # size of _last_checkpoint, normally well under 1 KB
 
 HISTORY_READS = 32                      # commits read at the same time for one table
-MAX_SEARCH_READS = 512                  # the same for all searches for metadata together, which take turns beyond it
+MAX_LOG_READS = 384                     # the same for all tables together, which take turns beyond it
+MAX_TABLE_LOADS = 10                    # tables loaded or updated by delta-rs at the same time
 LOG_CHUNK_BYTES = 1024 * 1024           # how much of a commit file to read at once when looking for commitInfo
 MAX_LISTED_FILES = 500                  # data files that the files API describes one by one
 
@@ -77,8 +78,12 @@ DELTA_READ_OPTIONS = {"timeout": "30s", "retry_timeout": "30s"}
 
 _logs_lock = threading.Lock()  # for replacing one SharedLog by another
 
-# Reads the commits for all searches for metadata. In order, so that no search waits for all of another one
-_search_reads = ThreadPoolExecutor(MAX_SEARCH_READS, thread_name_prefix="search-reads")
+# Reads the commits of all tables, in order, so that no table waits for all commits of another one. What runs in it
+# must not wait for something else that runs in it
+_log_reads = ThreadPoolExecutor(MAX_LOG_READS, thread_name_prefix="log-reads")
+
+# Held while delta-rs loads or updates a table, which takes the most memory. Not held while the JSON log is read
+_table_loads = threading.BoundedSemaphore(MAX_TABLE_LOADS)
 
 
 def is_s3_unreachable(e: BaseException) -> bool:
@@ -106,6 +111,7 @@ class MetadataUnknown(Exception):
 
     def __init__(self, cause: Any):
         super().__init__(f"{cause}, so the current table metadata cannot be determined")
+        self.cause = str(cause)
 
 
 class NoCredentials(Exception):
@@ -404,27 +410,39 @@ class LogCommit:
 class SharedLog:
     """What is known of the JSON log of one table. The snapshots of the table share it while any of them is used.
 
-    Commits never change, so what was read for an older version is still right for a newer one. The log is the same
-    one if the newest commit seen so far still has the same tag; see DeltaReader._shared_log.
+    A newer snapshot may only use it if none of the commits that were read has changed. The tag of each one is
+    therefore kept as it was when the commit was read; see DeltaReader._is_unchanged.
     """
 
-    def __init__(self, version: int, tag: Optional[str], credentials: Optional[dict]):
-        self.version = version          # the newest one seen, and the tag of its file
-        self.tag = tag
+    def __init__(self, version: int, credentials: Optional[dict]):
+        self.version = version          # the newest one seen
         self.credentials = credentials  # never in a log message
-        self.lock = threading.Lock()
+        self.lock = threading.Condition()  # notified when a commit has been read
         self.commits: dict[int, Once[LogCommit]] = {}
+        self.reading: set[int] = set()
+        self.tags: dict[int, Optional[str]] = {}    # of the commits that could be read
+        self.is_mixed = False           # a commit changed between two reads, so both states may be in use
         # (a, b): no commit after a, up to b, holds metadata. A search that was given up goes on from there
         self.without_metadata = (version, version)
         # The last search for the metadata, and the version it began at
         self.search: Optional[SharedSearch[dict]] = None
         self.search_version = version
 
-    def advance(self, version: int, tag: Optional[str]) -> None:
+    def begin_read(self, version: int) -> None:
+        with self.lock:
+            self.reading.add(version)
+
+    def end_read(self, version: int, is_read: bool, tag: Optional[str]) -> None:
+        with self.lock:
+            self.reading.discard(version)
+            if is_read:
+                self.is_mixed |= self.tags.setdefault(version, tag) != tag
+            self.lock.notify_all()
+
+    def advance(self, version: int) -> None:
         """Go on with a newer snapshot. Commits that could not be read are forgotten, so that it tries again."""
         with self.lock:
-            if version > self.version:
-                self.version, self.tag = version, tag
+            self.version = max(version, self.version)
             self.commits = {v: commit for v, commit in self.commits.items()
                             if _is_kept(v, self.version) and not commit.failed(lambda c: c.error is not None)}
 
@@ -445,12 +463,15 @@ class LogSnapshot:
         self.reason = reason
         self.s3 = reader._s3(connections=HISTORY_READS)
         self._reader = reader
-        self._newest = Once(self._find_newest)
-        self._metadata: Optional[dict | MetadataUnknown] = None
+        # Taken now, because it is only kept as long as a snapshot uses it, and this one may replace the last of them
+        known = reader._logs.get(reader.path)
+        self._newest = Once(lambda: self._find_newest(known))
+        self._metadata: Optional[dict] = None
+        self._unknown: Optional[str] = None  # why there is no metadata. Not as an error, which would refer to this
 
-    def _find_newest(self) -> tuple[int, bool, SharedLog]:
-        version, is_newest, tag = self._reader._current_version_from_s3(self.s3)
-        return version, is_newest, self._reader._shared_log(self.s3, version, tag)
+    def _find_newest(self, known: Optional[SharedLog]) -> tuple[int, bool, SharedLog]:
+        version, is_newest = self._reader._current_version_from_s3(self.s3)
+        return version, is_newest, self._reader._shared_log(self.s3, version, known)
 
     @property
     def version(self) -> int:
@@ -468,13 +489,14 @@ class LogSnapshot:
     @property
     def metadata(self) -> dict:
         """The table's metadata at this version. Raises MetadataUnknown if it cannot be determined."""
+        if self._unknown is not None:
+            raise MetadataUnknown(self._unknown)
         if self._metadata is None:
             try:
                 self._metadata = self._reader._get_metadata(self)
             except MetadataUnknown as e:
-                self._metadata = e
-        if isinstance(self._metadata, MetadataUnknown):
-            raise self._metadata
+                self._unknown = e.cause
+                raise
         return self._metadata
 
     def metadata_or_error(self) -> tuple[Optional[dict], Optional[str]]:
@@ -495,7 +517,7 @@ class LogSnapshot:
         check_wanted()  # history and health read many commits, one after the other
         commit = self.read(version)
         if isinstance(commit.error, CommitTooLarge):
-            raise commit.error
+            raise CommitTooLarge(version)  # not the kept error, which would then refer to this snapshot
         return commit
 
     def read(self, version: int) -> LogCommit:
@@ -507,13 +529,28 @@ class LogSnapshot:
             if version not in log.commits:
                 log.commits[version] = Once(lambda: self._read(version))
             commit = log.commits[version]
-        return commit.get()  # without the lock, so that several commits can be read at the same time
+        try:
+            return commit.get()  # without the lock, so that several commits can be read at the same time
+        except BaseException:
+            with log.lock:
+                if log.commits.get(version) is commit:
+                    del log.commits[version]  # such as when S3 does not answer. The next request tries again
+            raise
+        finally:
+            del commit  # see SharedSearch.result
 
     def _read(self, version: int) -> LogCommit:
+        log = self.log
+        log.begin_read(version)
+        is_read, tag = False, None
         try:
-            actions = self._reader._read_log_json(self.s3, version)
+            actions, tag = self._reader._read_log_json(self.s3, version)
+            is_read = True
         except CommitUnreadable as e:
+            e.__traceback__ = e.__context__ = None  # it is kept, and would refer to this snapshot
             return LogCommit(error=e)
+        finally:
+            log.end_read(version, is_read, tag)
         return LogCommit(
             info=next((a["commitInfo"] for a in actions if a.get("commitInfo") is not None), None),
             metadata=next((a["metaData"] for a in actions if a.get("metaData") is not None), None),
@@ -650,12 +687,14 @@ class DeltaReader:
         """Load the whole table, from its JSON log if delta-rs cannot read it."""
         log.info("Loading table")
         try:
-            tags, table = self._load()
-            return self._snapshot(table, tags.get(table.version()))
+            with _table_loads:
+                tags, table = self._load()
+                return self._snapshot(table, tags.get(table.version()))
         except Exception as e:
             if not _is_checkpoint_error(e):
                 raise
             log.warning("Large table — checkpoint unreadable, falling back to JSON log: %s", e)
+            e.__traceback__ = e.__context__ = None  # the snapshot keeps the error, which would refer to it
             return LogSnapshot(self, e)
 
     def _update(self, previous: TableSnapshot) -> Optional[TableSnapshot]:
@@ -678,10 +717,11 @@ class DeltaReader:
             return previous
         table = previous.table
         try:
-            table.update_incremental()
-            if table.version() < latest:
-                return None
-            return self._snapshot(table, tags.get(table.version()), previous)
+            with _table_loads:
+                table.update_incremental()
+                if table.version() < latest:
+                    return None
+                return self._snapshot(table, tags.get(table.version()), previous)
         except BaseException as e:
             if not is_failure(e):
                 raise
@@ -724,8 +764,8 @@ class DeltaReader:
         versions = sorted({*found, *range(max(found) + 1, version + 1)}, reverse=True)
         for start in range(0, len(versions), HISTORY_READS):
             batch = versions[start:start + HISTORY_READS]
-            with ThreadPoolExecutor(len(batch)) as pool:
-                reads = [pool.submit(self._read_commit_info, s3, v) for v in batch]
+            reads = [_log_reads.submit(self._read_commit_info, s3, v) for v in batch]
+            wait(reads)  # all of them, so that none goes on after an error
             for v, read in zip(batch, reads):
                 try:
                     info = read.result()
@@ -829,8 +869,8 @@ class DeltaReader:
                 raise FileNotFoundError(key) from e
             raise
 
-    def _read_log_json(self, s3, version: int) -> list[dict]:
-        """The commitInfo and metaData actions of a commit.
+    def _read_log_json(self, s3, version: int) -> tuple[list[dict], Optional[str]]:
+        """The commitInfo and metaData actions of a commit, and the tag of the file they were read from.
 
         Raises CommitUnreadable so callers never mistake a commit they know nothing about for one without them.
         """
@@ -853,7 +893,7 @@ class DeltaReader:
                         found.append(action)
             if is_empty:
                 raise ValueError("the file is empty")  # such as after a crash of the writer
-            return found
+            return found, obj.get("ETag")
         except CommitUnreadable:
             raise
         except FileNotFoundError:
@@ -1003,44 +1043,53 @@ class DeltaReader:
                         return commits, False
         return commits, listed < MAX_LOG_OBJECTS
 
-    def _current_version_from_s3(self, s3) -> tuple[int, bool, Optional[str]]:
-        """The newest version in the log, whether that is certain, and the tag of its file if it has one.
-
-        Starts at the last checkpoint, to list fewer files.
-        """
+    def _current_version_from_s3(self, s3) -> tuple[int, bool]:
+        """The newest version in the log, and whether that is certain. Starts at the last checkpoint, to list fewer files."""
         checkpoint = self._get_checkpoint_version(s3)
-        commits, complete = self._list_log(s3, from_version=checkpoint or 0, max_results=MAX_LOG_OBJECTS)
-        if commits:
-            version = max(commits)
-            return version, complete, commits[version]
+        versions, complete = self._list_log(s3, from_version=checkpoint or 0, max_results=MAX_LOG_OBJECTS)
+        if versions:
+            return max(versions), complete
         if checkpoint is not None:
-            return checkpoint, complete, None
+            return checkpoint, complete
         raise RuntimeError("Cannot determine table version: no .json files in _delta_log/")
 
-    def _shared_log(self, s3, version: int, tag: Optional[str]) -> SharedLog:
+    def _shared_log(self, s3, version: int, known: Optional[SharedLog]) -> SharedLog:
         """What is known of the log from other snapshots of the same table, or a new one if that does not fit."""
-        known = self._logs.get(self.path)
-        if known is not None and self._is_same_log(s3, known, version, tag):
-            known.advance(version, tag)
+        if known is not None and self._is_unchanged(s3, known, version):
+            known.advance(version)
             return known
         with _logs_lock:
             current = self._logs.get(self.path)
-            if current is not None and current is not known and tag is not None and (
-                    (version, tag, self._credentials) == (current.version, current.tag, current.credentials)):
-                return current  # another request at the same time was faster
-            log_state = self._logs[self.path] = SharedLog(version, tag, self._credentials)
+            if current is not None and current is not known and (
+                    (version, self._credentials) == (current.version, current.credentials)):
+                return current  # another request at the same time was faster. It has read nothing before this one began
+            log_state = self._logs[self.path] = SharedLog(version, self._credentials)
         return log_state
 
-    def _is_same_log(self, s3, known: SharedLog, version: int, tag: Optional[str]) -> bool:
-        """Whether what is known was read from this log, with these credentials, and is not about a newer version."""
-        with known.lock:
-            known_version, known_tag = known.version, known.tag
-        if known_tag is None or known_version > version or known.credentials != self._credentials:
+    def _is_unchanged(self, s3, known: SharedLog, version: int) -> bool:
+        """Whether every commit that was read before now is still the same in the log, so that the results are right.
+
+        Commits read later need no check: they are as new as if this snapshot had read them itself.
+        """
+        if known.version > version or known.credentials != self._credentials:
             return False
-        if known_version < version:
-            # The table can have been replaced by one with more commits
-            tag = self._list_commits(s3, known_version, 1).get(known_version)
-        return tag == known_tag
+        with known.lock:
+            before = known.reading | known.tags.keys()
+        if not before:
+            return True
+        first, last = min(before), max(before)
+        # If the listing reaches its limit, tags are missing, and the search starts again
+        current = self._list_commits(s3, first, last - first + 1)
+
+        def is_same(version: int) -> bool:
+            return known.tags[version] is not None and known.tags[version] == current.get(version)
+
+        with known.lock:
+            if known.is_mixed or not all(is_same(v) for v in before & known.tags.keys()):
+                return False
+            known.lock.wait_for(lambda: not before & known.reading)  # at most one group of commits per search
+            # Without a tag, a commit could not be read
+            return not known.is_mixed and before <= known.tags.keys() and all(map(is_same, before))
 
     def _get_metadata(self, snapshot: LogSnapshot) -> dict:
         """The newest metaData action up to the version of the snapshot, from a search that requests share.
@@ -1056,7 +1105,7 @@ class DeltaReader:
             # A search that began at a newer version may find metadata that is too new. After a much older one, there
             # would be many commits to read here
             if search is None or not start <= version <= start + MAX_HEALTH_COMMITS or not search.join():
-                search = SharedSearch(lambda is_wanted: self._find_metadata(snapshot, is_wanted))
+                search = SharedSearch(lambda is_wanted: self._search_metadata(snapshot, is_wanted))
                 search.start()
                 if version >= start:
                     log_state.search, log_state.search_version = search, version
@@ -1070,6 +1119,20 @@ class DeltaReader:
             return search.result()
         finally:
             search.leave()
+            del search  # see SharedSearch.result
+
+    def _search_metadata(self, snapshot: LogSnapshot, is_wanted: Callable[[], bool]) -> Optional[dict]:
+        """Like _find_metadata, for the thread of a search."""
+        try:
+            return self._find_metadata(snapshot, is_wanted)
+        except BaseException as e:
+            if not isinstance(e, MetadataUnknown):
+                log.exception("The search for the metadata failed")  # the requests get the error without its traceback
+            log_state = snapshot.log
+            with log_state.lock:
+                if log_state.search_version == snapshot.version:
+                    log_state.search = None  # the next view tries again, and nothing holds on to the error
+            raise
 
     def _find_metadata(self, snapshot: LogSnapshot, is_wanted: Callable[[], bool]) -> Optional[dict]:
         """The newest metaData action in the JSON log, up to the version of the snapshot.
@@ -1106,7 +1169,7 @@ class DeltaReader:
 
         Raises MetadataUnknown at a commit that cannot be read before that.
         """
-        reads = [_search_reads.submit(snapshot.read, v) for v in versions]
+        reads = [_log_reads.submit(snapshot.read, v) for v in versions]
         try:
             for version, read in zip(versions, reads):
                 commit = read.result()
@@ -1117,6 +1180,7 @@ class DeltaReader:
         finally:
             for read in reads:
                 read.cancel()  # those that have not started
+            del read, reads  # see SharedSearch.result
         return None
 
     # -------------------------------------------------------------------------
@@ -1183,7 +1247,7 @@ class DeltaReader:
                 return self._history_from_log(snapshot, limit)
             return [
                 _unread_commit(entry["version"]) if _TOO_LARGE in entry else _history_entry(entry)
-                for entry in snapshot.commits.first(limit)
+                for entry in snapshot.commits.first(limit, check_wanted)
             ]
 
     def _history_from_log(self, snapshot: LogSnapshot, limit: int) -> list[dict]:
@@ -1259,7 +1323,7 @@ class DeltaReader:
         with self._open() as snapshot:
             if isinstance(snapshot, LogSnapshot):
                 return self._health_from_log(snapshot, quote_table)
-            return self._health(snapshot, snapshot.commits.first(MAX_HEALTH_COMMITS), quote_table)
+            return self._health(snapshot, snapshot.commits.first(MAX_HEALTH_COMMITS, check_wanted), quote_table)
 
     def _health(self, snapshot: TableSnapshot, history: list[dict], quote_table: bool) -> dict:
         version = snapshot.version
