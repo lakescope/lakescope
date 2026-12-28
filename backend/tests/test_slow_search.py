@@ -105,6 +105,10 @@ class Storage:
     def __exit__(self, *args):
         self.release()  # also if the test has failed
 
+    def has_begun(self, table: str, groups: int) -> bool:
+        """Whether a search has begun to read all commits of its first groups. Those that wait can still be dropped."""
+        return len(self.versions(table)) == groups * HISTORY_READS
+
     def versions(self, table: str) -> list[int]:
         return sorted(version for (path, version), n in self.reads.items() for _ in range(n) if path.endswith(table))
 
@@ -339,7 +343,7 @@ def reload(server, storage, monkeypatch):
 
     def view(table, change=lambda: None):
         first = [server.ask("/api/info", table), server.ask("/api/schema", table)]
-        until(lambda: storage.held, "the search has begun")
+        until(lambda: storage.has_begun("slow", 2), "the search has begun")
         change()
         return first, [server.ask("/api/info", table), server.ask("/api/schema", table)]
 
@@ -743,7 +747,7 @@ def test_a_search_stops_when_the_last_client_has_disconnected(server, storage, t
     table = make_table(tmp_path / "slow")
     # More than may run at the same time, so that some have not started when they are closed
     views = [server.ask(f"/api/{endpoint}", table) for endpoint in WAITING for _ in range(main.MAX_SAME_REQUESTS + 2)]
-    until(lambda: server.open == len(views) and storage.held, "the search has begun")
+    until(lambda: server.open == len(views) and storage.has_begun("slow", 2), "the search has begun")
     for view in views[1:]:
         view.close()
     until(lambda: server.open == 1, "all but one are gone")
@@ -811,7 +815,7 @@ def test_a_search_counts_until_its_thread_has_ended(server, storage, tmp_path, m
 def test_a_view_during_the_last_reads_of_a_stopping_search(server, storage, tmp_path):
     table = make_table(tmp_path / "slow")
     first = server.ask("/api/schema", table)
-    until(lambda: storage.held, "the search has begun")
+    until(lambda: storage.has_begun("slow", 2), "the search has begun")
     first.close()
     until(lambda: server.open == 0, "the first view is gone")
     second = server.ask("/api/schema", table)
@@ -826,7 +830,7 @@ def test_new_commits_after_a_stopped_search(server, storage, tmp_path, monkeypat
     monkeypatch.setattr(snapshots, "REUSE_SECONDS", 0)
     table = make_table(tmp_path / "slow")
     first = server.ask("/api/schema", table)
-    until(lambda: storage.held, "the search has begun")
+    until(lambda: storage.has_begun("slow", 2), "the search has begun")
     first.close()
     until(lambda: server.open == 0, "the first view is gone")
     storage.release()
