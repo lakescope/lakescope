@@ -23,7 +23,7 @@ For up to 5 seconds, requests for the same table are answered from one loaded co
 
 If a table's checkpoint cannot be read, its schema, partition columns and properties come from the JSON log. [Large tables](health.md#large-tables) explains how they are found and when they cannot be. LakeScope then says so and never shows older ones as current:
 
-- `/api/info` returns the reason as text in `metadata_error`, and `null` for `name`, `partition_columns`, `created_time` and `configuration`. The version is still returned.
+- `/api/info` returns the reason as text in `metadata_error`, and `null` for `name`, `description`, `partition_columns`, `created_time` and `configuration`. The version is still returned.
 - `/api/schema` returns status 500 with the same text in `detail`.
 - `/api/health` returns the same `metadata_error`, and `null` for `checkpoint_interval`. The rules that need the interval or the retention period are in `not_evaluated`.
 - `/api/history` and `/api/files` do not depend on it.

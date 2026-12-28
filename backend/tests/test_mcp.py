@@ -599,7 +599,9 @@ def test_partition_columns_are_limited(local, tmp_path):
 def test_a_table_without_a_readable_checkpoint_says_what_is_unknown():
     info = _ask(BROKEN_CHECKPOINT_TABLE, "table_info")
     assert (info["num_files"], info["total_size_bytes"], info["total_rows"]) == (None, None, None)
-    assert "therefore unknown" in info["notes"][0]
+    assert "The file count, size and number of rows are therefore unknown." in info["notes"][0]
+    assert info["table_comment"] == "Orders by day of the week"
+    assert not any("comment" in note for note in info["notes"])
     sizes = _ask(BROKEN_CHECKPOINT_TABLE, "table_file_sizes")
     assert sizes["files_by_size"] is None and sizes["num_files"] is None and sizes["notes"]
     health = _ask(BROKEN_CHECKPOINT_TABLE, "table_health")

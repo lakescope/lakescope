@@ -31,12 +31,13 @@ def _commit(folder, version: int) -> object:
 
 
 def _change_metadata(folder, version: int, names: list[str], partition_columns=(), **configuration) -> None:
-    """Replace a commit by one that changes the columns, the partitioning and the properties."""
+    """Replace a commit by one that changes the comment, the columns, the partitioning and the properties."""
     fields = [{"name": name, "type": "long", "nullable": True, "metadata": {}} for name in names]
     _commit(folder, version).write_text("\n".join(json.dumps(action) for action in [
         {"commitInfo": {"timestamp": version, "operation": "CREATE OR REPLACE TABLE"}},
         {"metaData": {
-            "id": "t", "name": f"since-{version}", "format": {"provider": "parquet", "options": {}},
+            "id": "t", "name": f"since-{version}", "description": f"comment-{version}",
+            "format": {"provider": "parquet", "options": {}},
             "schemaString": json.dumps({"type": "struct", "fields": fields}),
             "partitionColumns": list(partition_columns), "createdTime": version,
             "configuration": {"delta.checkpointInterval": "7", **configuration},
@@ -54,8 +55,8 @@ def _shown(client, path) -> tuple:
     """What every endpoint says about the metadata."""
     info, health = get_json(client, "info", path), get_json(client, "health", path)
     assert info["metadata_error"] is None and health["metadata_error"] is None
-    return (info["version"], info["name"], info["created_time"], info["configuration"], info["partition_columns"],
-            [f["name"] for f in get_json(client, "schema", path)], health["checkpoint_interval"])
+    return (info["version"], info["name"], info["description"], info["created_time"], info["configuration"],
+            info["partition_columns"], [f["name"] for f in get_json(client, "schema", path)], health["checkpoint_interval"])
 
 
 def test_a_change_before_the_checkpoint(client, publish, tmp_path):
@@ -70,7 +71,7 @@ def test_a_change_before_the_checkpoint(client, publish, tmp_path):
     path = publish(broken)
     assert get_json(client, "info", path)["num_files"] is None  # the JSON log was read
     assert _shown(client, path) == (
-        5, "since-3", 3, {"delta.checkpointInterval": "7"}, ["new"], ["id", "new"], 7)
+        5, "since-3", "comment-3", 3, {"delta.checkpointInterval": "7"}, ["new"], ["id", "new"], 7)
     assert _shown(client, path) == _shown(client, publish(good))
     assert mcp_server._schema(main.make_reader(path), mcp_server._SchemaArguments())["partition_columns"] == ["new"]
 
@@ -110,7 +111,8 @@ def test_the_newest_of_several_changes(client, publish, tmp_path):
     for version in (2, 30, 45):
         _change_metadata(folder, version, [f"v{version}"])
     _checkpoint(folder)
-    assert _shown(client, publish(folder))[5] == ["v45"]
+    _, name, comment, *_, columns, _ = _shown(client, publish(folder))
+    assert (name, comment, columns) == ("since-45", "comment-45", ["v45"])
 
 
 @pytest.mark.parametrize("first", ["info", "history", "schema", "health"])
@@ -235,8 +237,10 @@ def test_unknown_metadata_is_said_to_be_unknown(client, publish, tmp_path, monke
 
     reader = main.make_reader(path)
     answer = mcp_server._table_info(reader, mcp_server._NoArguments())
-    assert [answer[name] for name in ("table_name", "partition_columns", "table_properties", "created_time")] == [None] * 4
-    assert answer["notes"][0].startswith(error)
+    for name in ("table_name", "table_comment", "partition_columns", "table_properties", "created_time"):
+        assert answer[name] is None
+    assert answer["notes"][0] == (f"{error}. The table's name, comment, creation time, partition columns and properties "
+                                  "are therefore unknown.")
     answer = mcp_server._schema(reader, mcp_server._SchemaArguments())
     assert (answer["columns"], answer["partition_columns"], answer["complete"]) == (None, None, False)
     assert answer["notes"] == [f"{error}."]
@@ -251,7 +255,7 @@ def test_a_damaged_commit_before_the_newest_metadata_does_not_matter(client, pub
     _checkpoint(folder)
     clean_up_log(folder, 2)
     _commit(folder, 2).write_text("{")
-    assert _shown(client, publish(folder))[5] == ["id", "new"]
+    assert _shown(client, publish(folder))[-2] == ["id", "new"]
 
 
 def test_the_sample_table_without_metadata(client):
@@ -313,6 +317,6 @@ def test_only_commits_that_other_panels_need_are_kept(client, publish, tmp_path,
     write_commits(folder, 0, 99)
     _checkpoint(folder)
     path = publish(folder)
-    assert _shown(client, path)[5] == ["id"]
+    assert _shown(client, path)[-2] == ["id"]
     snapshot = main.SNAPSHOTS.get(path, lambda previous: previous)
     assert sorted(snapshot.log.commits) == list(range(80, 100))

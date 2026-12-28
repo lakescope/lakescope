@@ -204,11 +204,11 @@ def _table_info(reader: DeltaReader, args: _NoArguments) -> dict:
     metadata_known = info["metadata_error"] is None
     notes = []
     if not metadata_known:
-        notes.append(f"{info['metadata_error']}. The table's name, creation time, partition columns and properties are "
-                     "therefore unknown.")
+        notes.append(f"{info['metadata_error']}. The table's name, comment, creation time, partition columns and "
+                     "properties are therefore unknown.")
     if info["num_files"] is None:
-        notes.append("The list of the table's files could not be read. The file count, size, number of rows and table "
-                     "comment are therefore unknown.")
+        notes.append("The list of the table's files could not be read. The file count, size and number of rows are "
+                     "therefore unknown.")
     notes += _size_notes(info)
     if info["num_files"] and info["total_rows"] is None:
         notes.append("The number of rows is unknown, because not every file has a row count in its statistics.")

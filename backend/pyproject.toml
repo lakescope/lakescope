@@ -1,6 +1,6 @@
 [project]
 name = "lakescope"
-version = "0.2.0"
+version = "0.2.1"
 description = "See what happened to a Delta Lake table: history, schema, files and health, read from its transaction log"
 readme = "README.md"
 license = "Apache-2.0"
