@@ -135,11 +135,12 @@ def hidden_credentials(session: boto3.Session):
     return frozen
 
 
-def _profile_credentials(profile: Optional[str]):
-    """The credentials of a profile, or None if there are none.
+@contextmanager
+def _profile_session(profile: Optional[str]) -> Iterator[boto3.Session]:
+    """The session of a profile, for one thread at a time.
 
-    The session is kept, because a new one gets new temporary credentials for a role every time. It renews
-    them itself when they expire. It does not notice edits to the AWS files, so those lead to a new session.
+    It is kept, because a new one gets new temporary credentials for a role every time. It renews them itself when
+    they expire. It does not notice edits to the AWS files, so those lead to a new session.
     """
     files = [os.path.expanduser(os.getenv(name) or default) for name, default in (
         ("AWS_SHARED_CREDENTIALS_FILE", "~/.aws/credentials"), ("AWS_CONFIG_FILE", "~/.aws/config"),
@@ -149,12 +150,14 @@ def _profile_credentials(profile: Optional[str]):
         kept_state, session = _sessions.get(profile, (None, None))
         if session is None or kept_state != state:
             session = boto3.Session(profile_name=profile)
-        frozen = hidden_credentials(session)
-        if frozen is None:
-            _sessions.pop(profile, None)  # look again next time
-            return None
-        _sessions[profile] = (state, session)
-        return frozen
+        yield session
+        _sessions[profile] = (state, session)  # not after an error
+
+
+def _profile_credentials(profile: Optional[str]):
+    """The credentials of a profile, or None if there are none. The session looks again next time then."""
+    with _profile_session(profile) as session:
+        return hidden_credentials(session)
 
 
 def _storage_options(access_key: str, secret_key: str, token: Optional[str], region: str) -> dict:
@@ -189,9 +192,9 @@ def _resolve_storage_options(profile: Optional[str], region: str) -> dict:
 def _auto_region(bucket: str, profile: Optional[str]) -> str:
     """The region of the bucket, or us-east-1 if S3 does not tell."""
     try:
-        session = boto3.Session(profile_name=profile)
-        s3 = session.client("s3", region_name="us-east-1", config=S3_CLIENT_CONFIG)
-        hidden_credentials(session)
+        with _profile_session(profile) as session:
+            s3 = session.client("s3", region_name="us-east-1", config=S3_CLIENT_CONFIG)
+            hidden_credentials(session)
         # S3 names no location for buckets in us-east-1
         return s3.get_bucket_location(Bucket=bucket)["LocationConstraint"] or "us-east-1"
     except (ConnectTimeoutError, ReadTimeoutError):

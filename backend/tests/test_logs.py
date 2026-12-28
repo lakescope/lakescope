@@ -15,8 +15,9 @@ import httpx
 import pytest
 from botocore.exceptions import ClientError, CredentialRetrievalError
 from botocore.parsers import ResponseParserError
+from conftest import BUCKET
 
-from lakescope import logs, main
+from lakescope import delta_reader, logs, main
 from lakescope.delta_reader import _resolve_storage_options
 from lakescope.logs import LogFormatter
 
@@ -166,7 +167,7 @@ def test_errors_keep_only_what_is_safe(error, kept):
 
 
 def test_known_credentials_are_hidden(monkeypatch):
-    monkeypatch.setattr(logs, "_secrets", set())
+    monkeypatch.setattr(logs, "_secrets", ())
     monkeypatch.setenv("AWS_SESSION_TOKEN", "from+the/environment==")
     monkeypatch.setenv("AWS_ACCESS_KEY_ID", "test")
     logs.hide("from a profile", None)
@@ -181,7 +182,7 @@ def test_known_credentials_are_hidden(monkeypatch):
     "FAKE\"SECRET\\/VALUE\n",
 ], ids=["line break", "windows line break", "spaces", "line break inside", "quotes"])
 def test_a_malformed_credential_is_hidden_however_it_is_written(monkeypatch, source, secret):
-    monkeypatch.setattr(logs, "_secrets", set())
+    monkeypatch.setattr(logs, "_secrets", ())
     if source == "a profile":
         logs.hide(secret)
     else:
@@ -214,7 +215,7 @@ def test_a_credential_that_ends_in_a_line_break_stays_out_of_the_log(client, mon
 
 
 def test_credentials_of_a_profile_are_hidden(monkeypatch, tmp_path):
-    monkeypatch.setattr(logs, "_secrets", set())
+    monkeypatch.setattr(logs, "_secrets", ())
     for name in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"):
         monkeypatch.delenv(name)
     (tmp_path / "credentials").write_text(
@@ -246,7 +247,7 @@ def malformed_profile(request, monkeypatch, tmp_path):
     monkeypatch.setenv("AWS_PROFILE", "broken")
     monkeypatch.setattr(main, "AWS_PROFILE", "broken")
     monkeypatch.setattr(boto3, "DEFAULT_SESSION", None)
-    monkeypatch.setattr(logs, "_secrets", set())
+    monkeypatch.setattr(logs, "_secrets", ())
     return token
 
 
@@ -264,8 +265,113 @@ def test_a_malformed_profile_stays_out_of_the_log_from_the_first_request(
             logging.LogRecord("x", logging.ERROR, "", 0, f"{malformed_profile}\\n{malformed_profile}", (), None))
 
 
+def _shown(text: str) -> str:
+    return LogFormatter("%(message)s").format(logging.LogRecord("x", logging.ERROR, "", 0, text, (), None))
+
+
+def _credentials(name: str) -> tuple[str, str, str]:
+    return f"FAKEKEYID-{name}", f"FAKESECRET-{name}", f"FAKETOKEN-{name}"
+
+
+def test_only_the_credentials_used_last_are_kept(monkeypatch):
+    monkeypatch.setattr(logs, "_secrets", ())
+    monkeypatch.setattr(logs, "_MAX_SECRET_SETS", 3, raising=False)
+    for i in range(10):
+        logs.hide(*_credentials(f"{i:04}"))
+        logs.hide(*_credentials("in use"))  # by every request, so newer ones do not push it out
+        assert _shown(" ".join(_credentials("in use"))) == "[hidden] [hidden] [hidden]"
+    for i in range(10):
+        text = " ".join(_credentials(f"{i:04}"))
+        assert _shown(text) == ("[hidden] [hidden] [hidden]" if i >= 8 else text)  # never a part of a set
+
+
+def test_credentials_stay_hidden_while_others_are_added(monkeypatch):
+    monkeypatch.setattr(logs, "_secrets", ())
+    monkeypatch.setattr(logs, "_MAX_SECRET_SETS", 20, raising=False)
+    in_use, done = " ".join(_credentials("in use")), threading.Event()
+    logs.hide(*_credentials("in use"))
+
+    def add(thread: int) -> None:
+        for i in range(500):
+            logs.hide(*_credentials(f"{thread}-{i}"))
+            logs.hide(*_credentials("in use"))
+
+    threads = [threading.Thread(target=add, args=(n,)) for n in range(4)]
+    for thread in threads:
+        thread.start()
+    threading.Thread(target=lambda: [t.join() for t in threads] and done.set()).start()
+    while not done.is_set():
+        assert _shown(in_use) == "[hidden] [hidden] [hidden]"
+    assert len(logs._secrets) == 20
+
+
+@pytest.fixture
+def role(monkeypatch, tmp_path):
+    """Lets the profile of LakeScope get a role, without a region. Returns the credentials used, newest last."""
+    config = tmp_path / "config"
+    config.write_text("[profile role]\nrole_arn = arn:aws:iam::123456789012:role/fake\nsource_profile = source\n"
+                      f"[profile source]\naws_access_key_id={KEY_ID}\naws_secret_access_key={SECRET}\n")
+    for name in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"):
+        monkeypatch.delenv(name)
+    monkeypatch.setenv("AWS_CONFIG_FILE", str(config))
+    monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(tmp_path / "none"))
+    monkeypatch.setenv("AWS_PROFILE", "role")
+    monkeypatch.setattr(main, "AWS_PROFILE", "role")
+    monkeypatch.setattr(main, "AWS_REGION", None)
+    monkeypatch.setattr(boto3, "DEFAULT_SESSION", None)
+    monkeypatch.setattr(delta_reader, "_sessions", {})
+    monkeypatch.setattr(logs, "_secrets", ())
+    used, hide = [], logs.hide
+
+    def recorded(*secrets):
+        used.append(secrets)
+        hide(*secrets)
+
+    monkeypatch.setattr(logs, "hide", recorded)
+    return used, config
+
+
+def _view(client) -> None:
+    main.SNAPSHOTS.clear()
+    assert client.get("/api/browse", params={"prefix": f"s3://{BUCKET}/"}).status_code == 200
+    delta_reader._auto_region(BUCKET, "role")
+
+
+def test_page_views_use_the_same_credentials_of_a_role(client, role):
+    used, config = role
+    for _ in range(5):
+        _view(client)
+    assert len(used) == 10
+    assert len(set(used)) == 2  # browsing has a session of its own
+
+    config.write_text(config.read_text() + "# changed\n")
+    _view(client)
+    assert len(set(used)) == 3  # the other session is made again
+    assert all(_shown(" ".join(secrets)) == "[hidden] [hidden] [hidden]" for secrets in used)
+
+
+def test_renewed_credentials_do_not_pile_up(client, role, monkeypatch, tmp_path):
+    used, config = role
+    monkeypatch.setattr(logs, "_MAX_SECRET_SETS", 4, raising=False)
+    # These expire so soon that boto3 renews them at every use
+    program = tmp_path / "renew.py"
+    program.write_text("""
+import datetime, json, uuid
+name, soon = uuid.uuid4().hex, datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=30)
+print(json.dumps({"Version": 1, "AccessKeyId": f"FAKEKEYID{name}", "SecretAccessKey": f"FAKESECRET{name}",
+                  "SessionToken": f"FAKETOKEN{name}", "Expiration": soon.isoformat()}))
+""")
+    config.write_text(f"[profile role]\ncredential_process = '{sys.executable}' -I '{program}'\n")
+    for _ in range(4):
+        _view(client)
+        assert _shown(" ".join(used[-1])) == "[hidden] [hidden] [hidden]"
+    assert len(used) == len(set(used)) == 8
+    assert [_shown(" ".join(s)) == "[hidden] [hidden] [hidden]" for s in used] == [False] * 4 + [True] * 4
+
+
 def test_the_old_name_of_the_session_token_is_hidden(client, monkeypatch, caplog):
-    monkeypatch.setattr(logs, "_secrets", set())
+    monkeypatch.setattr(logs, "_secrets", ())
+    monkeypatch.setattr(delta_reader, "_sessions", {})
     monkeypatch.setenv("AWS_SECURITY_TOKEN", "FAKEOLDTOKEN\n")
     monkeypatch.setattr(main, "AWS_REGION", None)
     caplog.handler.setFormatter(LogFormatter("%(message)s"))

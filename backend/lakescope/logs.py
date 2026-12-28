@@ -3,6 +3,8 @@ import json
 import logging
 import os
 import re
+import threading
+from itertools import chain
 from typing import Optional
 from urllib.parse import quote
 
@@ -30,18 +32,29 @@ def _advice(code: str) -> str:
 _MIN_SECRET_CHARS = 8
 # The last one is an old name that boto3 still reads
 _SECRET_VARIABLES = ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_SECURITY_TOKEN")
-_secrets: set[str] = set()
+# The newest sets of credentials, each hidden as a whole. Never changed, only replaced, so any thread can read it.
+# Usually there are few, as sessions are kept and renew theirs after a long time. If they are renewed at every use,
+# a request that goes on while this many newer sets arrive has credentials that are only left out in the known places:
+# answers of S3 and headers that Python refuses
+_MAX_SECRET_SETS = 100
+_secrets: tuple[tuple[Optional[str], ...], ...] = ()
+_secrets_lock = threading.Lock()
 
 
 def hide(*secrets: Optional[str]) -> None:
-    """Never write these values to the log. Those in environment variables are always left out."""
-    _secrets.update(s for s in secrets if s)
+    """Do not write this set of credentials to the log. Those in environment variables are always left out.
+
+    Call it at every use: only the sets that were used last are kept.
+    """
+    global _secrets
+    with _secrets_lock:
+        _secrets = (*(known for known in _secrets if known != secrets), secrets)[-_MAX_SECRET_SETS:]
 
 
 def _hide_secrets(text: str) -> str:
     in_environment = (os.getenv(name) or "" for name in _SECRET_VARIABLES)
     written = set()
-    for secret in {*tuple(_secrets), *in_environment}:
+    for secret in {*chain(*_secrets), *in_environment} - {None}:
         for value in {secret, secret.strip()}:  # some errors quote it without a line break at its end
             if len(value) >= _MIN_SECRET_CHARS:
                 # Also as they are written in Python, in JSON and in a URL
