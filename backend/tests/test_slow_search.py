@@ -9,6 +9,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import urlencode
@@ -19,7 +20,7 @@ from botocore.exceptions import EndpointConnectionError
 from conftest import BUCKET, write_commits
 from werkzeug.serving import WSGIRequestHandler
 
-from lakescope import delta_reader, main, snapshots
+from lakescope import delta_reader, local_paths, main, searches, snapshots
 from lakescope.delta_reader import HISTORY_READS, CommitTooLarge, DeltaReader
 from lakescope.sample_data.tables import upload
 from lakescope.snapshots import SnapshotStore
@@ -97,6 +98,12 @@ class Storage:
         until(lambda: self.held == held, "the commits are being read")
         self.release(held)
         until(lambda: self.held == HISTORY_READS, "the search has gone on")
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        self.release()  # also if the test has failed
 
     def versions(self, table: str) -> list[int]:
         return sorted(version for (path, version), n in self.reads.items() for _ in range(n) if path.endswith(table))
@@ -189,6 +196,12 @@ def columns(connection: http.client.HTTPConnection) -> list[str]:
 
 def no_search_runs() -> bool:
     return not any(thread.name == "search" for thread in threading.enumerate())
+
+
+def busy_threads() -> int:
+    """How many threads work for requests, without those that wait for new work."""
+    return sum(any(frame.f_code.co_name == "run" and frame.f_code.co_filename == searches.__file__
+                   for frame, _ in traceback.walk_stack(top)) for top in sys._current_frames().values())
 
 
 def check_that_others_answer(server, tmp_path) -> None:
@@ -455,6 +468,34 @@ def test_a_listing_that_is_cut_short_does_not_show_that_nothing_changed(server, 
     check_new_metadata(server, table, 100)
 
 
+def test_a_comparison_that_takes_too_long_counts_as_changed(server, storage, tmp_path, monkeypatch):
+    monkeypatch.setattr(snapshots, "REUSE_SECONDS", 0)
+    table = make_table(tmp_path / "slow")
+    for i in range(1000):  # the first page of a listing holds nothing else
+        (table / "_delta_log" / f"{0:020d}.{i}.crc").touch()
+    storage.release()
+    for limit, reads in ((60, 1), (0, 2)):  # in seconds, and how often each old commit was read in the end
+        monkeypatch.setattr(delta_reader, "MAX_COMPARED_SECONDS", limit, raising=False)
+        for _ in range(2 if limit else 1):
+            assert [field["name"] for field in server.get("/api/schema", table)] == ["id"]
+        assert {storage.reads[str(table.resolve()), version] for version in range(HELD_BELOW)} == {reads}
+
+
+def test_a_client_that_leaves_during_a_comparison_does_not_disturb_others(server, storage, tmp_path, monkeypatch):
+    monkeypatch.setattr(snapshots, "REUSE_SECONDS", 0)
+    table = make_table(tmp_path / "slow")
+    storage.release()
+    assert columns(server.ask("/api/schema", table)) == ["id"]
+    gate = Gate(monkeypatch, "_is_unchanged")
+    views = [server.ask(f"/api/{endpoint}", table) for endpoint in ("schema", "info")]
+    until(lambda: server.open == 2 and gate.running, "the log is compared")
+    views[0].close()
+    until(lambda: server.left == 1, "the server has noticed")
+    gate.open.set()
+    assert answer(views[1])["metadata_error"] is None
+    assert max(storage.reads.values()) == 1
+
+
 def test_a_commit_rewritten_after_a_stopped_search(server, storage, rewritten):
     table, rewrite = rewritten
     view = server.ask("/api/schema", table)
@@ -561,6 +602,51 @@ def test_histories_share_a_bounded_number_of_reads(server, tmp_path, monkeypatch
         assert gate.most == 8
 
 
+@pytest.mark.parametrize("place", ["s3", "local"])
+def test_other_spellings_of_a_path_share_one_limit(server, s3, tmp_path, monkeypatch, place):
+    [table] = healthy_tables(tmp_path, 1, 3)
+    if place == "s3":
+        upload(s3, table, BUCKET, f"{tmp_path.name}/table")
+        path = f"s3://{BUCKET}/{tmp_path.name}/table"
+        spellings = [path, f"{path}/", f" {path}", f"{path[:-5]}t%61ble", f"{path[:-5]}%2Ftable"]
+    else:
+        path = table.resolve().as_posix()
+        (tmp_path / "link").symlink_to(table)
+        spellings = [path, f"{path}/", f"{path}/../{table.name}", path.replace("/healthy", "//healthy"),
+                     (tmp_path / "link").as_posix()]
+        if table.with_name("HEALTHY0").exists():  # such as on macOS
+            spellings.append(table.with_name("HEALTHY0").as_posix())
+    gate = Gate(monkeypatch, "get_files")
+    views = [server.ask("/api/files", spelling) for spelling in spellings for _ in range(2)]
+    until(lambda: server.open == len(views) and gate.running >= main.MAX_SAME_REQUESTS, "requests run")
+    time.sleep(0.3)  # more would begin now
+    gate.open.set()
+    for view in views:
+        view.getresponse().read()
+    assert gate.most == main.MAX_SAME_REQUESTS
+
+
+def test_the_path_is_not_looked_up_in_the_event_loop(server, tmp_path, monkeypatch):
+    """A disk that does not answer does not keep others waiting."""
+    [table] = healthy_tables(tmp_path, 1, 3)
+    arrived, go_on = threading.Event(), threading.Event()
+    original = local_paths.resolve_inside
+
+    def resolve(*args):
+        arrived.set()
+        assert go_on.wait(30)
+        return original(*args)
+
+    monkeypatch.setattr(local_paths, "resolve_inside", resolve)
+    view = server.ask("/api/info", table)
+    until(arrived.is_set, "the path is looked up")
+    try:
+        assert server.get("/health") == {"status": "ok"}
+    finally:
+        go_on.set()
+    assert answer(view)["version"] == 2
+
+
 def test_a_bounded_number_of_tables_is_loaded_at_the_same_time(server, tmp_path, monkeypatch):
     """More requests wait without a thread."""
     monkeypatch.setattr(main, "MAX_WHOLE_TABLES", 2, raising=False)
@@ -568,7 +654,7 @@ def test_a_bounded_number_of_tables_is_loaded_at_the_same_time(server, tmp_path,
     views = [server.ask("/api/info", table) for table in healthy_tables(tmp_path, 5, 3)]
     until(lambda: server.open == len(views) and gate.running >= 2, "tables are loaded")
     time.sleep(0.3)  # more would begin now
-    assert sum(thread.name.startswith("AnyIO") for thread in threading.enumerate()) == 2
+    assert busy_threads() == 2
     assert server.get("/health") == {"status": "ok"}
     gate.open.set()
     assert [answer(view)["version"] for view in views] == [2] * 5
@@ -676,6 +762,50 @@ def test_a_search_stops_when_the_last_client_has_disconnected(server, storage, t
     assert (info["version"], info["metadata_error"]) == (LAST, None)
     assert [field["name"] for field in server.get("/api/schema", table)] == ["id"]
     assert storage.versions("slow") == list(range(LAST + 1))
+
+
+def test_reads_that_wait_for_their_turn_are_dropped_with_the_last_client(server, storage, tmp_path, monkeypatch):
+    """Those that have begun go on, but the history of another table does not wait for the others."""
+    with ThreadPoolExecutor(8) as pool, storage:
+        monkeypatch.setattr(delta_reader, "_log_reads", pool)
+        tables = [make_table(tmp_path / f"slow{i}", 31) for i in range(3)]  # all of their commits are held back
+        views = [server.ask("/api/info", table) for table in tables]
+        until(lambda: storage.held == 8 and pool._work_queue.qsize() == 3 * HISTORY_READS - 8, "reads are waiting")
+        for view in views:
+            view.close()
+        until(lambda: server.open == 0, "all clients are gone")
+        [healthy] = healthy_tables(tmp_path, 1, 4)
+        history = server.ask("/api/history", healthy, timeout=15)
+        until(lambda: pool._work_queue.qsize() == 3 * HISTORY_READS - 8 + 4, "the history waits")
+        storage.release(8)
+        assert len(answer(history)) == 4
+        until(no_search_runs, "the searches have ended")
+        assert sum(n for (table, _), n in storage.reads.items() if "slow" in table) == 8
+
+        storage.release()
+        assert server.get("/api/info", tables[0])["metadata_error"] is None  # as if nothing had been stopped
+
+
+def test_a_search_counts_until_its_thread_has_ended(server, storage, tmp_path, monkeypatch):
+    monkeypatch.setattr(searches, "MAX_SEARCHES", 2, raising=False)
+
+    def running() -> int:
+        return sum(thread.name == "search" for thread in threading.enumerate())
+
+    for i in range(6):
+        view = server.ask("/api/info", make_table(tmp_path / f"slow{i}", 31))
+        until(lambda: len(main.SNAPSHOTS.logs) and storage.held >= min(i + 1, 2) * HISTORY_READS, "it is searched")
+        time.sleep(0.2)  # another search would begin now
+        view.close()
+        until(lambda: server.open == 0, "the client is gone")
+    assert running() == 2
+    last = server.ask("/api/info", make_table(tmp_path / "small", 7))
+    until(lambda: server.open == 1, "it waits for a thread")
+    assert server.get("/health") == {"status": "ok"}
+    storage.release()
+    assert answer(last)["metadata_error"] is None
+    until(no_search_runs, "the searches have ended")
+    assert {table.rpartition("/")[2] for table, _ in storage.reads} == {"slow0", "slow1", "small"}
 
 
 def test_a_view_during_the_last_reads_of_a_stopping_search(server, storage, tmp_path):

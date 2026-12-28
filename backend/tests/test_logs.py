@@ -1,4 +1,5 @@
 """What S3 answers to a refused request can hold the session token, which must not get out."""
+import json
 import logging
 import os
 import socket
@@ -7,6 +8,7 @@ import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import quote
 
 import httpx
 import pytest
@@ -170,6 +172,44 @@ def test_known_credentials_are_hidden(monkeypatch):
     message = "from+the/environment== from%2Bthe%2Fenvironment%3D%3D from+the\\/environment== from a profile s3://test"
     record = logging.LogRecord("x", logging.ERROR, "", 0, message, (), None)
     assert LogFormatter("%(message)s").format(record) == "[hidden] [hidden] [hidden] [hidden] s3://test"
+
+
+@pytest.mark.parametrize("source", ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "a profile"])
+@pytest.mark.parametrize("secret", [
+    "FAKE+SECRET/VALUE\n", "FAKE+SECRET/VALUE\r\n", "\t FAKE+SECRET/VALUE ", "FAKE+SECRET\n/VALUE",
+    "FAKE\"SECRET\\/VALUE\n",
+], ids=["line break", "windows line break", "spaces", "line break inside", "quotes"])
+def test_a_malformed_credential_is_hidden_however_it_is_written(monkeypatch, source, secret):
+    monkeypatch.setattr(logs, "_secrets", set())
+    if source == "a profile":
+        logs.hide(secret)
+    else:
+        monkeypatch.setenv(source, secret)
+    trimmed = secret.strip()
+    for value in (secret, trimmed):
+        for written in (value, repr(value), repr(value.encode()), json.dumps(value),
+                        json.dumps(value).replace("/", "\\/"), quote(value, safe="")):
+            record = logging.LogRecord("x", logging.ERROR, "", 0, f"before {written} after", (), None)
+            text = LogFormatter("%(message)s").format(record)
+            assert "[hidden]" in text
+            assert "FAKE" not in text and "SECRET" not in text and "VALUE" not in text
+
+
+def test_a_short_value_with_spaces_around_it_is_not_taken_for_a_secret(monkeypatch):
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "test\n\n\n\n\n")
+    record = logging.LogRecord("x", logging.ERROR, "", 0, "s3://test", (), None)
+    assert LogFormatter("%(message)s").format(record) == "s3://test"
+
+
+@pytest.mark.parametrize("name", ["AWS_ACCESS_KEY_ID", "AWS_SESSION_TOKEN"])  # those that are sent to S3
+def test_a_credential_that_ends_in_a_line_break_stays_out_of_the_log(client, monkeypatch, caplog, name):
+    monkeypatch.setenv(name, "FAKECREDENTIAL\n")
+    caplog.handler.setFormatter(LogFormatter("%(message)s"))
+    answers = [client.get(f"/api/{endpoint}", params={"path": "s3://bucket/table", "prefix": "s3://bucket/"})
+               for endpoint in ENDPOINTS]
+    assert all(answer.status_code >= 500 for answer in answers)
+    assert "Browsing failed" in caplog.text and "[hidden]" in caplog.text
+    assert "FAKECREDENTIAL" not in caplog.text + "".join(answer.text for answer in answers)
 
 
 def test_credentials_of_a_profile_are_hidden(monkeypatch, tmp_path):

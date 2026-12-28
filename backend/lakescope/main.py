@@ -4,6 +4,7 @@ import os
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Annotated, Any, Callable, Optional, TypeVar
+from urllib.parse import unquote
 from weakref import WeakValueDictionary
 
 import anyio
@@ -143,24 +144,32 @@ _all_requests: anyio.lowlevel.RunVar[tuple[anyio.CapacityLimiter, anyio.Capacity
     anyio.lowlevel.RunVar("all_requests"))
 
 
-def _requests_for(endpoint: str, path: str) -> tuple[TableRequests, tuple[anyio.CapacityLimiter, ...]]:
-    """What requests for the table share, and the limiters for this endpoint and table, for whole tables, and for all
-    requests about tables."""
+def _request_limits() -> tuple[anyio.CapacityLimiter, anyio.CapacityLimiter]:
+    """The limiters for whole tables, and for all requests about tables."""
     try:
-        tables, all_requests = _table_requests.get(), _all_requests.get()
+        return _all_requests.get()
     except LookupError:
-        tables = WeakValueDictionary()
         all_requests = anyio.CapacityLimiter(MAX_WHOLE_TABLES), anyio.CapacityLimiter(MAX_TABLE_THREADS)
-        _table_requests.set(tables)
         _all_requests.set(all_requests)
-    # Not checked yet, but only compared. A wrong path just gets limiters of its own
-    key = (path or DEFAULT_TABLE_PATH).rstrip("/")
+        _table_requests.set(WeakValueDictionary())
+        return all_requests
+
+
+def _s3_table_key(path: str) -> str:
+    """The same for every way to write the path of a table on S3. Raises if path is not allowed."""
+    # delta-rs decodes %61 and leaves out empty parts
+    return "/".join(filter(None, unquote(make_reader(path).path).split("/")))
+
+
+def _requests_for(endpoint: str, key: str) -> tuple[TableRequests, anyio.CapacityLimiter]:
+    """What requests for the table share, and the limiter for this endpoint and table."""
+    tables = _table_requests.get()
     table = tables.get(key)
     if table is None:
         table = tables[key] = TableRequests()
     if endpoint not in table.turns:
         table.turns[endpoint] = anyio.CapacityLimiter(MAX_SAME_REQUESTS)
-    return table, (table.turns[endpoint], *all_requests)
+    return table, table.turns[endpoint]
 
 
 async def _respond_about_table(request: Request, action: str, path: str, read: Callable[[DeltaReader], Any]) -> Any:
@@ -170,10 +179,17 @@ async def _respond_about_table(request: Request, action: str, path: str, read: C
         while (await request.receive())["type"] != "http.disconnect":
             pass
 
-    table, limiters = _requests_for(request.url.path, path)
+    whole_tables, threads = _request_limits()
+    root, resolved = LOCAL_ROOT, path or DEFAULT_TABLE_PATH
     try:
+        if root is not None and local_paths.is_local(resolved):
+            key = await run_while_wanted(  # in a thread, because it reads from the disk
+                lambda: _respond(action, lambda: local_paths.folder_id(resolved, root)), disconnected, limiter=threads)
+        else:
+            key = _respond(action, lambda: _s3_table_key(path))
+        table, turn = _requests_for(request.url.path, key)
         return await run_while_wanted(
-            lambda: _respond(action, lambda: table.read(path, read)), disconnected, *limiters)
+            lambda: _respond(action, lambda: table.read(path, read)), disconnected, turn, whole_tables, threads)
     except RequestGone:  # before it was its turn
         raise HTTPException(status_code=499)
 

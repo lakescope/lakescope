@@ -47,6 +47,19 @@ def resolve_inside(path: str, root: Path) -> Path:
     return resolved
 
 
+def folder_id(path: str, root: Path) -> str:
+    """The same for every way to write the path of a folder inside root, also if the disk ignores upper and lower case.
+
+    Raises like resolve_inside.
+    """
+    folder = resolve_inside(path, root)
+    try:
+        stat = folder.stat()
+    except OSError:
+        return folder.as_posix()  # there is no such folder, which validate_local_table reports
+    return f"{stat.st_dev}-{stat.st_ino}"
+
+
 def _is_table_inside(folder: Path, root: Path) -> bool:
     """Like is_table, but raises instead of looking into a log that is linked from outside root."""
     resolve_inside(str(folder / "_delta_log"), root)
@@ -126,13 +139,12 @@ class LocalLogClient:
         return self
 
     def paginate(self, Bucket: str, Prefix: str, StartAfter: str = "", PaginationConfig: dict | None = None):
-        """Yield one page with the files directly in the folder Prefix, sorted as S3 sorts them."""
+        """Yield pages with the files directly in the folder Prefix, sorted as S3 sorts them."""
         with os.scandir(Prefix) as entries:
             keys = sorted(f"{Prefix}{e.name}" for e in entries if e.is_file())
-        keys = [key for key in keys if key > StartAfter]
-        yield {"Contents": [
-            {"Key": key, "ETag": file_tag(key)} for key in keys[:(PaginationConfig or {}).get("MaxItems")]
-        ]}
+        keys = [key for key in keys if key > StartAfter][:(PaginationConfig or {}).get("MaxItems")]
+        for start in range(0, len(keys), 1000):  # as S3 does, so that a caller can stop in between
+            yield {"Contents": [{"Key": key, "ETag": file_tag(key)} for key in keys[start:start + 1000]]}
 
 
 def _tag(stat: os.stat_result) -> str:

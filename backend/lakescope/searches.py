@@ -4,6 +4,7 @@ Nothing here knows what is searched: DeltaReader passes that in. A request runs 
 Python cannot stop from outside. Its work therefore has to ask now and then whether it is still wanted.
 """
 import threading
+from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable
 from concurrent.futures import FIRST_COMPLETED, Future, wait
 from contextlib import asynccontextmanager, nullcontext
@@ -15,6 +16,8 @@ import anyio.from_thread
 import anyio.to_thread
 
 T = TypeVar("T")
+
+MAX_SEARCHES = 400  # that run at the same time, as many as requests about tables. Others wait without a thread
 
 # Done when nobody waits for the answer of the request that this thread works on. None outside of a request
 _gone: ContextVar[Optional[Future]] = ContextVar("gone", default=None)
@@ -105,10 +108,14 @@ async def run_while_wanted(
 class SharedSearch(Generic[T]):
     """A search in a thread of its own, for the requests that have joined it.
 
-    It gets a function to call before each step. If that returns False, nobody waits any more and the search must
-    end. This is decided together with the last request leaving, so a search that has ended without a result is
-    never joined, and one that goes on has never lost anything.
+    It gets a function to call before each step, from any thread. If that returns False, nobody waits any more and
+    the search must end. This is decided together with the last request leaving, so a search that has ended without a
+    result is never joined, and one that goes on has never lost anything.
     """
+
+    _threads_lock = threading.Lock()
+    _threads = 0  # counted until they end, also if nobody waits for their search any more
+    _queue: deque["SharedSearch"] = deque()
 
     def __init__(self, search: Callable[[Callable[[], bool]], T]):
         self._search: Optional[Callable[[Callable[[], bool]], T]] = search
@@ -118,7 +125,27 @@ class SharedSearch(Generic[T]):
         self._result: Future = Future()
 
     def start(self) -> None:
-        threading.Thread(target=self._run, name="search", daemon=True).start()
+        """Search in a new thread, or once there are fewer than MAX_SEARCHES."""
+        cls = SharedSearch
+        with cls._threads_lock:
+            if cls._threads >= MAX_SEARCHES:
+                # Without those that nobody waits for, so there are never more than requests
+                cls._queue = deque(search for search in cls._queue if search._is_wanted())
+                cls._queue.append(self)
+                return
+            threading.Thread(target=self._run_all, name="search", daemon=True).start()
+            cls._threads += 1
+
+    def _run_all(self) -> None:
+        """Run this search, and then those that wait for a thread."""
+        cls, search = SharedSearch, self
+        while True:
+            search._run()
+            with cls._threads_lock:
+                if not cls._queue:
+                    cls._threads -= 1
+                    return
+                search = cls._queue.popleft()
 
     def join(self) -> bool:
         """Wait for this search too, or return False if it was given up or failed. Call leave afterwards."""

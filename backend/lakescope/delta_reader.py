@@ -1,5 +1,6 @@
 import json
 import logging
+import math
 import os
 import re
 import threading
@@ -36,6 +37,7 @@ MAX_METADATA_SECONDS = 60               # the same as a time. The UI gives up af
 MAX_LOG_OBJECTS = 20_000                # objects listed under _delta_log/
 MAX_COMPARED_OBJECTS = 100_000          # the same, to see if commits that were read have changed. One request lists
                                         # 1,000 objects, which costs less than to read their commits again
+MAX_COMPARED_SECONDS = 30               # the same as a time. Leaves enough for a new search before the UI gives up
 MAX_LOG_FILE_BYTES = 64 * 1024 * 1024   # how much of one JSON commit file is read
 MAX_POINTER_BYTES = 1024 * 1024         # size of _last_checkpoint, normally well under 1 KB
 
@@ -1022,14 +1024,16 @@ class DeltaReader:
         return sorted(self._list_commits(s3, from_version, max_results))
 
     def _list_commits(self, s3, from_version: int, max_results: int,
-                      max_objects: Optional[int] = None) -> dict[int, Optional[str]]:
+                      max_objects: Optional[int] = None, max_seconds: float = math.inf) -> dict[int, Optional[str]]:
         """The versions in the log at or after from_version, each with a tag that changes if its file is replaced."""
-        return self._list_log(s3, from_version, max_results, max_objects)[0]
+        return self._list_log(s3, from_version, max_results, max_objects, max_seconds)[0]
 
     def _list_log(self, s3, from_version: int, max_results: int,
-                  max_objects: Optional[int] = None) -> tuple[dict[int, Optional[str]], bool]:
+                  max_objects: Optional[int] = None, max_seconds: float = math.inf,
+                  ) -> tuple[dict[int, Optional[str]], bool]:
         """Like _list_commits, and whether the listing reached the end of the log."""
         max_objects = max_objects or MAX_LOG_OBJECTS
+        deadline = time.monotonic() + max_seconds
         # StartAfter is exclusive. Without the .json suffix this sorts before from_version's own file
         start_after = f"{self._log_prefix}{from_version:020d}"
         commits: dict[int, Optional[str]] = {}
@@ -1050,6 +1054,8 @@ class DeltaReader:
                     commits[version] = obj.get("ETag")
                     if len(commits) >= max_results:
                         return commits, False
+            if time.monotonic() >= deadline:
+                return commits, False
         return commits, listed < max_objects
 
     def _current_version_from_s3(self, s3) -> tuple[int, bool]:
@@ -1092,8 +1098,8 @@ class DeltaReader:
         if not before:
             return True
         first, last = min(before), max(before)
-        # If the listing reaches its limit, tags are missing, and the search starts again
-        current = self._list_commits(s3, first, last - first + 1, MAX_COMPARED_OBJECTS)
+        # If the listing reaches one of its limits, tags are missing, and the search starts again
+        current = self._list_commits(s3, first, last - first + 1, MAX_COMPARED_OBJECTS, MAX_COMPARED_SECONDS)
 
         def is_same(version: int) -> bool:
             return known.tags[version] is not None and known.tags[version] == current.get(version)
@@ -1168,7 +1174,10 @@ class DeltaReader:
                 if time.monotonic() >= deadline:
                     raise MetadataUnknown(f"The search in the log was stopped after {MAX_METADATA_SECONDS} seconds, at "
                                           f"version {batch[0]}")
-                found = self._newest_metadata_in(snapshot, batch)
+                try:
+                    found = self._newest_metadata_in(snapshot, batch, is_wanted)
+                except RequestGone:
+                    return None
                 if found is not None:
                     return found[1]
                 if version >= up_to and batch[-1] <= after:
@@ -1178,12 +1187,19 @@ class DeltaReader:
                                   "ones were not searched")
         raise MetadataUnknown("No commit in the log holds the table metadata")
 
-    def _newest_metadata_in(self, snapshot: LogSnapshot, versions: range) -> Optional[tuple[int, dict]]:
+    def _newest_metadata_in(self, snapshot: LogSnapshot, versions: range,
+                            is_wanted: Callable[[], bool] = lambda: True) -> Optional[tuple[int, dict]]:
         """The first metaData action in a few commits, newest first, and its version.
 
-        Raises MetadataUnknown at a commit that cannot be read before that.
+        Raises MetadataUnknown at a commit that cannot be read before that, and RequestGone at one that was no longer
+        wanted when it was its turn.
         """
-        reads = [_log_reads.submit(snapshot.read, v) for v in versions]
+        def read_if_wanted(version: int) -> LogCommit:
+            if not is_wanted():
+                raise RequestGone
+            return snapshot.read(version)
+
+        reads = [_log_reads.submit(read_if_wanted, v) for v in versions]
         try:
             for version, read in zip(versions, reads):
                 commit = read.result()

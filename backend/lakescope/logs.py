@@ -1,4 +1,5 @@
 """The log of the backend and the command, which never holds the answers of S3."""
+import json
 import logging
 import os
 import re
@@ -36,12 +37,16 @@ def hide(*secrets: Optional[str]) -> None:
 
 
 def _hide_secrets(text: str) -> str:
-    in_environment = (os.getenv(n) for n in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN"))
+    in_environment = (os.getenv(n) or "" for n in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN"))
+    written = set()
     for secret in {*tuple(_secrets), *in_environment}:
-        if secret and len(secret) >= _MIN_SECRET_CHARS:
-            # Also as they are written in a URL and in JSON
-            for written in {secret, quote(secret, safe=""), secret.replace("/", "\\/")}:
-                text = text.replace(written, "[hidden]")
+        for value in {secret, secret.strip()}:  # some errors quote it without a line break at its end
+            if len(value) >= _MIN_SECRET_CHARS:
+                # Also as they are written in Python, in JSON and in a URL
+                escaped = {value, repr(value)[1:-1], json.dumps(value)[1:-1]}
+                written |= escaped | {e.replace("/", "\\/") for e in escaped} | {quote(value, safe="")}
+    for value in sorted(written, key=len, reverse=True):  # the longest first, because one can hold another
+        text = text.replace(value, "[hidden]")
     return text
 
 
