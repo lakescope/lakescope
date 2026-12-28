@@ -12,7 +12,7 @@ scripts/build-package.sh                                                        
 
 ## Rules
 
-The code review checks pull requests against these rules.
+Code reviews check pull requests against these rules. The maintainers start them; none runs automatically.
 
 ### Reading tables
 

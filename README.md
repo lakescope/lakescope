@@ -94,7 +94,7 @@ Built with Python, FastAPI, [delta-rs](https://github.com/delta-io/delta-rs), bo
 2. Run backend + frontend locally (see [Development](docs/development.md)), and the backend and end-to-end tests
 3. Open a pull request — describe what and why
 
-GitHub tests every pull request, and Claude reviews it. See [Pull request checks](docs/development.md#pull-request-checks).
+GitHub tests every pull request. See [Pull request checks](docs/development.md#pull-request-checks).
 
 ## License
 
