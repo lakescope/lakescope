@@ -651,6 +651,41 @@ def test_the_path_is_not_looked_up_in_the_event_loop(server, tmp_path, monkeypat
     assert answer(view)["version"] == 2
 
 
+def test_the_lookup_of_a_path_has_the_same_limit(server, tmp_path, monkeypatch):
+    """And its turn is free again when a client has left or the path is refused."""
+    monkeypatch.setattr(main, "MAX_SAME_REQUESTS", 1)
+    [table] = healthy_tables(tmp_path, 1, 3)
+    lock, go_on, running, most = threading.Lock(), threading.Event(), [], []
+    original = local_paths.folder_id
+
+    def folder_id(*args):
+        with lock:
+            running.append(1)
+            most.append(len(running))
+        try:
+            assert go_on.wait(30)
+            return original(*args)
+        finally:
+            with lock:
+                running.pop()
+
+    monkeypatch.setattr(local_paths, "folder_id", folder_id)
+    views = [server.ask("/api/info", table) for _ in range(4)]
+    until(lambda: server.open == 4 and running, "a path is looked up")
+    time.sleep(0.3)  # more would begin now
+    for view in views[:2]:
+        view.close()
+    until(lambda: server.left == 2, "the server has noticed")
+    go_on.set()
+    assert [answer(view)["version"] for view in views[2:]] == [2, 2]
+    assert max(most) == 1
+    for _ in range(2):
+        refused = server.ask("/api/info", str(tmp_path.resolve().parent), timeout=15)
+        assert refused.getresponse().status == 403
+        refused.close()
+    assert server.get("/api/info", table)["version"] == 2
+
+
 def test_a_bounded_number_of_tables_is_loaded_at_the_same_time(server, tmp_path, monkeypatch):
     """More requests wait without a thread."""
     monkeypatch.setattr(main, "MAX_WHOLE_TABLES", 2, raising=False)

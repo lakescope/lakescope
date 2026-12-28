@@ -21,6 +21,7 @@ from lakescope.delta_reader import (
     DeltaReader,
     MetadataUnknown,
     NoCredentials,
+    hidden_credentials,
     is_failure,
     is_s3_unreachable,
 )
@@ -183,8 +184,12 @@ async def _respond_about_table(request: Request, action: str, path: str, read: C
     root, resolved = LOCAL_ROOT, path or DEFAULT_TABLE_PATH
     try:
         if root is not None and local_paths.is_local(resolved):
-            key = await run_while_wanted(  # in a thread, because it reads from the disk
-                lambda: _respond(action, lambda: local_paths.folder_id(resolved, root)), disconnected, limiter=threads)
+            # In a thread, because it reads from the disk. It has a turn for the path as it is written, and gives it up
+            # before it waits for the one of the table. as_written keeps the turns for others meanwhile
+            as_written, turn = _requests_for(request.url.path, resolved)
+            key = await run_while_wanted(
+                lambda: _respond(action, lambda: local_paths.folder_id(resolved, root)), disconnected, turn,
+                limiter=threads)
         else:
             key = _respond(action, lambda: _s3_table_key(path))
         table, turn = _requests_for(request.url.path, key)
@@ -295,7 +300,10 @@ def _browse_client():
             "aws_secret_access_key": secret_key,
             "aws_session_token": os.getenv("AWS_SESSION_TOKEN") or None,
         }
-    return boto3.client("s3", region_name=AWS_REGION or "us-east-1", config=config, **credentials)
+    s3 = boto3.client("s3", region_name=AWS_REGION or "us-east-1", config=config, **credentials)
+    if not credentials:
+        hidden_credentials(boto3.DEFAULT_SESSION)  # the session that boto3.client uses
+    return s3
 
 
 def _browse(prefix: str) -> dict:

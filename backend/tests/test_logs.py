@@ -10,12 +10,13 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import quote
 
+import boto3
 import httpx
 import pytest
 from botocore.exceptions import ClientError, CredentialRetrievalError
 from botocore.parsers import ResponseParserError
 
-from lakescope import logs
+from lakescope import logs, main
 from lakescope.delta_reader import _resolve_storage_options
 from lakescope.logs import LogFormatter
 
@@ -222,6 +223,57 @@ def test_credentials_of_a_profile_are_hidden(monkeypatch, tmp_path):
     _resolve_storage_options("hidden", "us-east-1")
     record = logging.LogRecord("x", logging.ERROR, "", 0, f"{KEY_ID} {SECRET} {TOKEN}", (), None)
     assert LogFormatter("%(message)s").format(record) == "[hidden] [hidden] [hidden]"
+
+
+@pytest.fixture(params=["file", "process", "source profile"])
+def malformed_profile(request, monkeypatch, tmp_path):
+    """The settings of a profile whose session token holds a line break. Returns the token without it."""
+    token = "FAKEPROFILETOKEN"
+    keys = f"aws_access_key_id={KEY_ID}\naws_secret_access_key={SECRET}\naws_session_token={token}\n  {token}\n"
+    answer = tmp_path / "answer.json"
+    answer.write_text(json.dumps(
+        {"Version": 1, "AccessKeyId": KEY_ID, "SecretAccessKey": SECRET, "SessionToken": f"{token}\n"}))
+    (tmp_path / "config").write_text("[profile broken]\n" + {
+        "file": keys,
+        "process": f"credential_process = cat '{answer}'\n",
+        "source profile": "role_arn = arn:aws:iam::123456789012:role/fake\nsource_profile = source\n"
+                          f"[profile source]\n{keys}",
+    }[request.param])
+    for name in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"):
+        monkeypatch.delenv(name)
+    monkeypatch.setenv("AWS_CONFIG_FILE", str(tmp_path / "config"))
+    monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(tmp_path / "none"))
+    monkeypatch.setenv("AWS_PROFILE", "broken")
+    monkeypatch.setattr(main, "AWS_PROFILE", "broken")
+    monkeypatch.setattr(boto3, "DEFAULT_SESSION", None)
+    monkeypatch.setattr(logs, "_secrets", set())
+    return token
+
+
+@pytest.mark.parametrize("endpoint", ["browse", "info"])
+def test_a_malformed_profile_stays_out_of_the_log_from_the_first_request(
+        client, monkeypatch, caplog, request, malformed_profile, endpoint):
+    monkeypatch.setattr(main, "AWS_REGION", None)  # so that LakeScope asks S3 for it
+    caplog.handler.setFormatter(LogFormatter("%(message)s"))
+    answer = client.get(f"/api/{endpoint}", params={"path": "s3://bucket/table", "prefix": "s3://bucket/"})
+    assert answer.status_code >= 500
+    assert "Invalid header value [hidden]" in caplog.text
+    assert malformed_profile not in caplog.text + answer.text
+    if "source profile" not in request.node.name:  # boto3 does not tell what it gets a role with
+        assert malformed_profile not in LogFormatter().format(
+            logging.LogRecord("x", logging.ERROR, "", 0, f"{malformed_profile}\\n{malformed_profile}", (), None))
+
+
+def test_the_old_name_of_the_session_token_is_hidden(client, monkeypatch, caplog):
+    monkeypatch.setattr(logs, "_secrets", set())
+    monkeypatch.setenv("AWS_SECURITY_TOKEN", "FAKEOLDTOKEN\n")
+    monkeypatch.setattr(main, "AWS_REGION", None)
+    caplog.handler.setFormatter(LogFormatter("%(message)s"))
+    client.get("/api/info", params={"path": "s3://bucket/table"})
+    assert "Could not auto-detect region" in caplog.text
+    assert "FAKEOLDTOKEN" not in caplog.text
+    record = logging.LogRecord("x", logging.ERROR, "", 0, "FAKEOLDTOKEN", (), None)
+    assert LogFormatter("%(message)s").format(record) == "[hidden]"
 
 
 @pytest.mark.parametrize("message, logged", [

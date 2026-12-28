@@ -28,6 +28,8 @@ def _advice(code: str) -> str:
 
 # Shorter values are not secrets of AWS, and hiding a word such as "test" would garble the log
 _MIN_SECRET_CHARS = 8
+# The last one is an old name that boto3 still reads
+_SECRET_VARIABLES = ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_SECURITY_TOKEN")
 _secrets: set[str] = set()
 
 
@@ -37,7 +39,7 @@ def hide(*secrets: Optional[str]) -> None:
 
 
 def _hide_secrets(text: str) -> str:
-    in_environment = (os.getenv(n) or "" for n in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN"))
+    in_environment = (os.getenv(name) or "" for name in _SECRET_VARIABLES)
     written = set()
     for secret in {*tuple(_secrets), *in_environment}:
         for value in {secret, secret.strip()}:  # some errors quote it without a line break at its end
@@ -47,7 +49,9 @@ def _hide_secrets(text: str) -> str:
                 written |= escaped | {e.replace("/", "\\/") for e in escaped} | {quote(value, safe="")}
     for value in sorted(written, key=len, reverse=True):  # the longest first, because one can hold another
         text = text.replace(value, "[hidden]")
-    return text
+    # Python quotes a header it refuses. It can hold credentials that LakeScope never sees, such as those of the
+    # source_profile that boto3 gets a role with
+    return re.sub(r"(Invalid header value )b['\"].*", r"\1[hidden]", text)
 
 
 def _errors(record: logging.LogRecord) -> list[BaseException]:

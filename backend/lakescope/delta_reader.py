@@ -122,6 +122,19 @@ _sessions: dict[Optional[str], tuple[tuple, boto3.Session]] = {}
 _sessions_lock = threading.Lock()
 
 
+def hidden_credentials(session: boto3.Session):
+    """The credentials that a session and its clients use, or None. The log leaves them out from now on.
+
+    Call it before the first request of a client, but after making it: boto3 may need its region to get a role.
+    """
+    creds = session.get_credentials()
+    if creds is None:
+        return None
+    frozen = creds.get_frozen_credentials()
+    logs.hide(frozen.access_key, frozen.secret_key, frozen.token)
+    return frozen
+
+
 def _profile_credentials(profile: Optional[str]):
     """The credentials of a profile, or None if there are none.
 
@@ -136,12 +149,12 @@ def _profile_credentials(profile: Optional[str]):
         kept_state, session = _sessions.get(profile, (None, None))
         if session is None or kept_state != state:
             session = boto3.Session(profile_name=profile)
-        creds = session.get_credentials()
-        if creds is None:
+        frozen = hidden_credentials(session)
+        if frozen is None:
             _sessions.pop(profile, None)  # look again next time
             return None
         _sessions[profile] = (state, session)
-        return creds.get_frozen_credentials()
+        return frozen
 
 
 def _storage_options(access_key: str, secret_key: str, token: Optional[str], region: str) -> dict:
@@ -170,14 +183,15 @@ def _resolve_storage_options(profile: Optional[str], region: str) -> dict:
             "No AWS credentials found. Set AWS_PROFILE, or AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY, "
             "and start LakeScope again"
         )
-    logs.hide(frozen.access_key, frozen.secret_key, frozen.token)
     return _storage_options(frozen.access_key, frozen.secret_key, frozen.token, region)
 
 
 def _auto_region(bucket: str, profile: Optional[str]) -> str:
     """The region of the bucket, or us-east-1 if S3 does not tell."""
     try:
-        s3 = boto3.Session(profile_name=profile).client("s3", region_name="us-east-1", config=S3_CLIENT_CONFIG)
+        session = boto3.Session(profile_name=profile)
+        s3 = session.client("s3", region_name="us-east-1", config=S3_CLIENT_CONFIG)
+        hidden_credentials(session)
         # S3 names no location for buckets in us-east-1
         return s3.get_bucket_location(Bucket=bucket)["LocationConstraint"] or "us-east-1"
     except (ConnectTimeoutError, ReadTimeoutError):
