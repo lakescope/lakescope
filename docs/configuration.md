@@ -30,6 +30,18 @@ The panels of a page share one loaded copy of the table, so they show the same v
 
 A loaded table takes memory for each of its data files: about 150 MB for 100,000 files in one measurement, with statistics for 10 columns. For very large tables, lower `MAX_CACHED_TABLES`. With `0`, every panel loads the table for itself, which needs more requests, and more memory while a page loads. The [search for the metadata](health.md#large-tables) of a table whose checkpoint cannot be read is shared even then, but nothing is kept after it, so one that was stopped begins again.
 
+### S3 keys with percent codes
+
+Use the name as listed in S3. For example, `a%62` and `ab` are different tables.
+For keys containing a percent code, LakeScope reads the transaction log by exact
+key into a private temporary directory. This avoids a second decoding step in
+delta-rs. Only JSON commits and classic checkpoints are copied. The directory is
+removed after loading the snapshot. New commits trigger a new copy.
+
+The copy is limited to 64 MiB and 20,000 listed objects. LakeScope checks a
+60-second time limit between objects. If it hits a limit or needs a V2
+checkpoint, it uses the JSON log and explains why file statistics are unavailable.
+
 ### Slow tables
 
 A table that takes long to read does not keep others waiting:

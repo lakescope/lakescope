@@ -612,7 +612,7 @@ def test_other_spellings_of_a_path_share_one_limit(server, s3, tmp_path, monkeyp
     if place == "s3":
         upload(s3, table, BUCKET, f"{tmp_path.name}/table")
         path = f"s3://{BUCKET}/{tmp_path.name}/table"
-        spellings = [path, f"{path}/", f" {path}", f"{path[:-5]}t%61ble", f"{path[:-5]}%2Ftable"]
+        spellings = [path, f"{path}/", f" {path}", f"{path}//", f"{path}/ "]
     else:
         path = table.resolve().as_posix()
         (tmp_path / "link").symlink_to(table)

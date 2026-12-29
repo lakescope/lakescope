@@ -4,7 +4,6 @@ import os
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Annotated, Any, Callable, Optional, TypeVar
-from urllib.parse import unquote
 from weakref import WeakValueDictionary
 
 import anyio
@@ -158,8 +157,8 @@ def _request_limits() -> tuple[anyio.CapacityLimiter, anyio.CapacityLimiter]:
 
 def _s3_table_key(path: str) -> str:
     """The same for every way to write the path of a table on S3. Raises if path is not allowed."""
-    # delta-rs decodes %61 and leaves out empty parts
-    return "/".join(filter(None, unquote(make_reader(path).path).split("/")))
+    # Validation already normalizes the URI. Percent codes are part of the key.
+    return make_reader(path).path
 
 
 def _requests_for(endpoint: str, key: str) -> tuple[TableRequests, anyio.CapacityLimiter]:
