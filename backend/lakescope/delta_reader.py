@@ -12,6 +12,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from functools import cached_property
 from itertools import chain, islice
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any, Optional
 from weakref import WeakValueDictionary
 
@@ -23,7 +25,7 @@ from deltalake import DeltaTable
 
 from lakescope import findings, logs
 from lakescope.findings import MB
-from lakescope.local_paths import LocalLogClient, file_tag, is_local
+from lakescope.local_paths import LocalLogClient, NotADeltaTable, file_tag, is_local
 from lakescope.searches import RequestGone, SharedSearch, check_wanted, free_slot
 from lakescope.snapshots import Once, SharedList, SnapshotStore
 
@@ -97,6 +99,10 @@ def is_s3_unreachable(e: BaseException) -> bool:
 
 class CommitUnreadable(Exception):
     """What a commit holds is unknown. The message is safe to return to clients."""
+
+
+class LiteralPathLimit(Exception):
+    """A percent-encoded S3 key needs the JSON-only reader. Safe to show to callers."""
 
 
 class CommitTooLarge(CommitUnreadable):
@@ -628,6 +634,7 @@ class DeltaReader:
         self.path = path.rstrip("/")
         self.profile = profile or None
         self.is_local = is_local(path)
+        self._literal_s3_key = not self.is_local and re.search(r"%[0-9A-Fa-f]{2}", self.path) is not None
         self._region = region
         self._store = store if store is not None and store.max_tables > 0 else None
         # Also shared if the store is turned off, so that the requests of a page view do not search the log each
@@ -714,8 +721,12 @@ class DeltaReader:
         """Load the whole table, from its JSON log if delta-rs cannot read it."""
         log.info("Loading table")
         try:
+            if self._literal_s3_key:
+                return self._literal_s3_snapshot()
             tags, table = self._load()
             return self._snapshot(table, tags.get(table.version()))
+        except LiteralPathLimit as e:
+            return LogSnapshot(self, e.with_traceback(None))
         except Exception as e:
             if not _is_checkpoint_error(e):
                 raise
@@ -741,6 +752,8 @@ class DeltaReader:
         latest = max(tags)
         if latest == previous.version:
             return previous
+        if self._literal_s3_key:
+            return None  # the temporary log no longer exists
         table = previous.table
         try:
             table.update_incremental()
@@ -816,6 +829,54 @@ class DeltaReader:
             log.warning("Commit %d has no commitInfo in its first %d bytes", version, MAX_LOG_FILE_BYTES)
             raise CommitTooLarge(version)
         return {}
+
+    def _literal_s3_snapshot(self) -> TableSnapshot:
+        """Read a literal percent code without letting delta-rs open a different table.
+
+        Escaping '%' in the URI only fixes the listing. delta-rs decodes the listed keys again
+        when opening them. Give it a private, bounded copy of just the log, read by exact S3 key.
+        """
+        s3 = self._s3()
+        deadline = time.monotonic() + MAX_METADATA_SECONDS
+        first = self._get_checkpoint_version(s3) or 0
+        # A stale pointer must not hide the commits needed to rebuild the table.
+        if first and not self._list_checkpoints(s3, first, first, MAX_LOG_OBJECTS)[0]:
+            first = 0
+        pages = s3.get_paginator("list_objects_v2").paginate(
+            Bucket=self.bucket, Prefix=self._log_prefix, StartAfter=f"{self._log_prefix}{first:020d}",
+        )
+        tags = {}
+        remaining = MAX_LOG_FILE_BYTES
+        with TemporaryDirectory() as folder:
+            log_dir = Path(folder) / "_delta_log"
+            log_dir.mkdir()
+            objects = (obj for page in pages for obj in page.get("Contents", []))
+            for count, obj in enumerate(objects, 1):
+                check_wanted()
+                if count > MAX_LOG_OBJECTS or time.monotonic() >= deadline:
+                    raise LiteralPathLimit("The transaction log exceeded the listing or time limit")
+                name = obj["Key"].removeprefix(self._log_prefix)
+                # Only flat, fixed-format log filenames may become local paths. Never copy data files.
+                if re.fullmatch(r"[0-9]{20}\.json", name):
+                    tags[int(name[:20])] = obj.get("ETag")
+                elif not re.fullmatch(r"[0-9]{20}\.checkpoint(?:\.[0-9]{10}\.[0-9]{10})?\.parquet", name):
+                    if CHECKPOINT_FILE.fullmatch(name):
+                        raise LiteralPathLimit("V2 checkpoints are unavailable for S3 paths containing percent codes")
+                    continue
+                remaining -= obj["Size"]
+                if remaining < 0:
+                    raise LiteralPathLimit("The transaction log exceeded the temporary copy size limit")
+                condition = {"IfMatch": obj["ETag"]} if obj.get("ETag") else {}
+                response = s3.get_object(Bucket=self.bucket, Key=obj["Key"], **condition)
+                with closing(response["Body"]) as body:
+                    data = body.read(obj["Size"] + 1)
+                    if len(data) != obj["Size"]:
+                        raise RuntimeError("Log file size changed while reading the table")
+                    (log_dir / name).write_bytes(data)
+            if not first and not any(log_dir.iterdir()):
+                raise NotADeltaTable("There is no Delta table at this S3 path")
+            table = DeltaTable(folder)
+            return self._snapshot(table, tags.get(table.version()))
 
     def _load(self) -> tuple[dict[int, Optional[str]], DeltaTable]:
         """The tags of the newest commits, if they will be needed, and the table."""
@@ -1330,7 +1391,9 @@ class DeltaReader:
             return self._files(snapshot)
 
     def _no_files(self, reason: Exception) -> dict:
-        if _is_unknown_type_error(reason):
+        if isinstance(reason, LiteralPathLimit):
+            error = f"{reason} — file stats unavailable for this table"
+        elif _is_unknown_type_error(reason):
             error = "A column has a type LakeScope does not know — file stats unavailable for this table"
         elif _is_path_error(reason):
             error = "The table's path has an unusual character — file stats unavailable for this table"
