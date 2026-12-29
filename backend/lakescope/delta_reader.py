@@ -290,6 +290,12 @@ def _metric(metrics: dict, *names: str) -> Optional[int]:
     return next((v for v in (_safe_int(metrics, n) for n in names) if v is not None), None)
 
 
+def _commit_operation(commit: dict) -> str:
+    """Treat a non-text operation like a missing one in both history and health."""
+    operation = commit.get("operation")
+    return operation if isinstance(operation, str) else ""
+
+
 def _commit_metrics(commit: dict) -> dict:
     """A commit's metrics for the history API. Names differ between Spark, delta-rs and operations.
 
@@ -589,7 +595,7 @@ class HealthSearch:
 
     def add(self, commit: dict) -> None:
         """Look at a commit, given as its commitInfo and version."""
-        operation = commit.get("operation") or ""
+        operation = _commit_operation(commit)
         if not operation:
             self.commits_without_info += 1
         if self.last_vacuum is None and "VACUUM" in operation:
@@ -1438,7 +1444,7 @@ def _history_entry(commit: dict) -> dict:
     return {
         "version": commit.get("version"),
         "timestamp": commit.get("timestamp"),
-        "operation": commit.get("operation") or "UNKNOWN",
+        "operation": _commit_operation(commit) or "UNKNOWN",
         "user": (
             commit.get("userName")
             or commit.get("userMetadata")
@@ -1464,7 +1470,7 @@ def _unread_commit(version: int) -> dict:
 
 def _finding_commit(commit: dict) -> findings.Commit:
     """A commit for the health rules, from its commitInfo and version."""
-    operation = commit.get("operation") or ""
+    operation = _commit_operation(commit)
     return findings.Commit(
         version=commit.get("version"),
         timestamp=commit.get("timestamp"),

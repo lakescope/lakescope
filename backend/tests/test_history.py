@@ -196,7 +196,10 @@ def test_a_commit_without_info_makes_the_vacuum_rule_unsure(client, publish, tmp
 
 
 @pytest.mark.parametrize("broken", [False, True])
-@pytest.mark.parametrize("info", [{}, {"timestamp": 3}, {"timestamp": 3, "operation": None}])
+@pytest.mark.parametrize("info", [
+    {}, {"timestamp": 3}, {"timestamp": 3, "operation": None},
+    {"timestamp": 3, "operation": 17}, {"timestamp": 3, "operation": ["VACUUM"]},
+])
 def test_incomplete_info(client, publish, tmp_path, info, broken):
     write_commits(tmp_path, 0, 5)
     DeltaTable(str(tmp_path)).create_checkpoint()
@@ -207,7 +210,9 @@ def test_incomplete_info(client, publish, tmp_path, info, broken):
     commits = get_json(client, "history", path)
     assert [c["version"] for c in commits] == [5, 4, 3, 2, 1, 0]
     assert (commits[2]["operation"], commits[2]["timestamp"]) == ("UNKNOWN", info.get("timestamp"))
-    assert get_json(client, "health", path)["commits_without_info"] == 1
+    health = get_json(client, "health", path)
+    assert health["commits_without_info"] == 1
+    assert health["last_vacuum"] is None
 
 
 @pytest.mark.parametrize("broken", [False, True])

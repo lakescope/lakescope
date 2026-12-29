@@ -32,7 +32,7 @@ If a table's checkpoint cannot be read, its schema, partition columns and proper
 
 ### Commits without information
 
-The `commitInfo` record in a Delta commit is optional, and some writers leave it out. `/api/history` still lists such a commit under its own version, with the `operation` `UNKNOWN`, the `user` `unknown`, and `null` for the time and all metrics. If only the operation is missing, the other fields are filled in.
+The `commitInfo` record in a Delta commit is optional, and some writers leave it out. `/api/history` still lists such a commit under its own version, with the `operation` `UNKNOWN`, the `user` `unknown`, and `null` for the time and all metrics. If the operation is missing or is not a string, LakeScope reports `UNKNOWN` and keeps the other fields.
 
 `commits_without_info` in `/api/health` counts the commits without an operation that were found before the search ended. The search ends when the last VACUUM, OPTIMIZE and schema change are all found, or after 1,000 commits. If it is not 0, one of these commits may be a later VACUUM, OPTIMIZE or schema change than the one reported.
 
